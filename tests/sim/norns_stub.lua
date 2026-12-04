@@ -3,6 +3,7 @@
 -- params implementation. Load it, then dofile("chorder.lua") and call init().
 
 NOW, TEMPO, LOG = 0, 120, {}
+ON_TIMES = {}   -- {t=seconds, key=...} for every note-on, in order
 SOUNDING = {}   -- "port:ch:note" -> true while a MIDI note is on
 MX_ON = {}      -- "mx:name:note" -> true while an mx.samples voice is on
 
@@ -39,6 +40,7 @@ function clock.sync(b)
 end
 function clock.get_tempo() return TEMPO end
 function clock.get_beats() return NOW / beat() end
+function clock.get_beat_sec() return beat() end
 function ADVANCE(t)
   local target = NOW + t
   while true do
@@ -59,7 +61,7 @@ end
 local function device(port)
   local function key(n, ch) return port..":"..ch..":"..n end
   return {
-    note_on = function(_, n, v, ch) SOUNDING[key(n, ch)] = true; LOG[#LOG+1] = "on "..key(n, ch) end,
+    note_on = function(_, n, v, ch) SOUNDING[key(n, ch)] = true; LOG[#LOG+1] = "on "..key(n, ch); ON_TIMES[#ON_TIMES+1] = {t=NOW, key=key(n, ch)} end,
     note_off = function(_, n, _, ch) SOUNDING[key(n, ch)] = nil; LOG[#LOG+1] = "off "..key(n, ch) end,
     cc = function(_, cc, _, ch)
       if cc == 123 then for k in pairs(SOUNDING) do if k:match("^"..port..":"..ch..":") then SOUNDING[k] = nil end end end
@@ -68,7 +70,12 @@ local function device(port)
 end
 midi = { vports = {{name="kbd"}, {name="synth"}}, to_msg = function(d) return d end }
 INPUT = nil
-function midi.connect(p) local d = device(p); if p == 1 then INPUT = d end; return d end
+local ports = {}  -- one device object per port, as on norns
+function midi.connect(p)
+  ports[p] = ports[p] or device(p)
+  if p == 1 then INPUT = ports[p] end
+  return ports[p]
+end
 
 -- params
 local P, order = {}, {}
@@ -108,7 +115,7 @@ end
 
 -- mx.samples stand-in
 local mxs = { new = function() return {
-  on = function(_, d) MX_ON["mx:"..d.name..":"..d.midi] = true; LOG[#LOG+1] = "on mx:"..d.name..":"..d.midi end,
+  on = function(_, d) MX_ON["mx:"..d.name..":"..d.midi] = true; LOG[#LOG+1] = "on mx:"..d.name..":"..d.midi; ON_TIMES[#ON_TIMES+1] = {t=NOW, key="mx:"..d.name..":"..d.midi} end,
   off = function(_, d) MX_ON["mx:"..d.name..":"..d.midi] = nil; LOG[#LOG+1] = "off mx:"..d.name..":"..d.midi end,
 } end }
 function include(path)
@@ -127,6 +134,16 @@ function STUCK()
   for k in pairs(MX_ON) do t[#t+1] = k end
   table.sort(t)
   return table.concat(t, " ")
+end
+-- Distinct note-on times (seconds, rounded to 0.1 ms) since index `from`.
+function ON_AT(from)
+  local seen, out = {}, {}
+  for i = (from or 1), #ON_TIMES do
+    local t = math.floor(ON_TIMES[i].t * 10000 + 0.5) / 10000
+    if not seen[t] then seen[t] = true; out[#out+1] = t end
+  end
+  table.sort(out)
+  return out
 end
 function COUNT_ONS()
   local n = 0

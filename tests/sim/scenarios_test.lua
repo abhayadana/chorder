@@ -3,6 +3,12 @@
 -- Each scenario loads a fresh chorder into the stub runtime, plays notes on a
 -- virtual keyboard and checks what is still sounding.
 
+if _VERSION < "Lua 5.3" then
+  print(_VERSION.." found, but chorder needs Lua 5.3+ (the Norns version).")
+  print("Run with lua5.3 or lua5.4, e.g.: lua5.4 tests/sim/scenarios_test.lua")
+  os.exit(2)
+end
+
 local real_print = print
 local failures, passed = 0, 0
 
@@ -100,6 +106,68 @@ scenario("MIDI gate retrigger does not cut the newer note", function()
   assert(s:find("1:1:60", 1, true), "re-struck chord was cut early: ["..s.."]")
   NOTE(60, 0); ADVANCE(1)
   expect_silent("after release")
+end)
+
+-- ---- timing (120 BPM: one beat = 0.5 s, quantize division 1/4 beat = 0.125 s)
+
+local function near(a, b) return math.abs(a - b) < 0.0005 end
+local function expect_times(got, want, what)
+  local g = {}
+  for i = 1, #want do g[i] = got[i] and string.format("%.4f", got[i]) or "nil" end
+  for i = 1, #want do
+    assert(got[i] and near(got[i], want[i]),
+      what..": expected "..table.concat(want, " ").." got "..table.concat(g, " "))
+  end
+end
+
+scenario("strum steps are timed from the key press, not a global tick", function()
+  params:set("chorder_out_mode", 3); params:set("chorder_strum", 1)
+  ADVANCE(0.03); NOTE(60, 100); ADVANCE(0.5)
+  expect_times(ON_AT(), {0.03, 0.155, 0.28}, "unquantized strum")
+end)
+
+scenario("quantized chord starts on the next grid line", function()
+  params:set("chorder_out_mode", 3); params:set("chorder_quantize", 2); params:set("chorder_strum", 1)
+  ADVANCE(0.03); NOTE(60, 100); ADVANCE(0.5)
+  expect_times(ON_AT(), {0.125, 0.25, 0.375}, "quantized strum")
+end)
+
+scenario("swing delays odd grid lines by the swing amount", function()
+  params:set("chorder_out_mode", 3); params:set("chorder_quantize", 2); params:set("chorder_strum", 1)
+  params:set("chorder_swing_mode", 2); params:set("chorder_swing_pct", 50)
+  ADVANCE(0.01); NOTE(60, 100); ADVANCE(0.6)
+  -- grid lines 1, 2, 3: line 1 and 3 are odd and move 0.0625 s later
+  expect_times(ON_AT(), {0.1875, 0.25, 0.4375}, "swung strum")
+end)
+
+scenario("strum speed in milliseconds", function()
+  params:set("chorder_out_mode", 3); params:set("chorder_strum", 1)
+  params:set("chorder_step_unit", 2); params:set("chorder_step_ms", 20)
+  ADVANCE(0.03); NOTE(60, 100); ADVANCE(0.5)
+  expect_times(ON_AT(), {0.03, 0.05, 0.07}, "20 ms strum")
+end)
+
+scenario("arp steps land on the beat grid", function()
+  params:set("arp_out_mode", 3); params:set("arp_enable", 2)
+  ADVANCE(0.03); NOTE(60, 100); local from = #ON_TIMES + 1
+  ADVANCE(0.6)
+  expect_times(ON_AT(from), {0.125, 0.25, 0.375, 0.5}, "arp grid")
+end)
+
+scenario("arp swing delays odd steps", function()
+  params:set("arp_out_mode", 3); params:set("arp_enable", 2)
+  params:set("arp_swing_mode", 2); params:set("arp_swing_pct", 50)
+  ADVANCE(0.01); NOTE(60, 100); local from = #ON_TIMES + 1
+  ADVANCE(0.6)
+  expect_times(ON_AT(from), {0.1875, 0.25, 0.4375, 0.5}, "arp swing")
+end)
+
+scenario("arp can start immediately on the key press", function()
+  params:set("arp_out_mode", 3); params:set("arp_enable", 2); params:set("arp_start", 2)
+  ADVANCE(0.1); NOTE(60, 100); local from = #ON_TIMES + 1
+  ADVANCE(0.4)
+  -- plays at 0.1, skips the 0.125 grid line (too close), then stays on grid
+  expect_times(ON_AT(from), {0.1, 0.25, 0.375, 0.5}, "immediate arp")
 end)
 
 real_print(string.format("%d passed, %d failed", passed, failures))

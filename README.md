@@ -3,6 +3,7 @@ A four-voice chord-based instrument for Monome Norns.
 
 See [Note lifecycle and panic](docs/note-lifecycle.md) for how notes are released,
 what panic does, and how to run the tests.
+See [Timing](docs/timing.md) for strum step length in ms, swing, quantize and the beat-locked arp.
 
 - Lanes / voices
    - Three performance lanes: **Chord** (main), **Free Play A**, and **Free Play B**
