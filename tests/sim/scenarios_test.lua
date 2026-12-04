@@ -108,7 +108,7 @@ scenario("MIDI gate retrigger does not cut the newer note", function()
   expect_silent("after release")
 end)
 
--- ---- timing (120 BPM: one beat = 0.5 s, quantize division 1/4 beat = 0.125 s)
+-- ---- timing (120 BPM: one beat = 0.5 s, quantize division 1/16 = 0.125 s)
 
 local function near(a, b) return math.abs(a - b) < 0.0005 end
 local function expect_times(got, want, what)
@@ -221,6 +221,53 @@ scenario("pattern ratchets multiply the global ratchet", function()
   ADVANCE(0.5)  -- the next four steps, each hit four times
   local n2 = select(2, arp_notes(from):gsub("%S+", ""))
   assert(n2 == 16, "x2 pattern with global x2: expected 16 hits, got "..n2)
+end)
+
+
+-- ---- cleanup (strums, mx.samples)
+
+scenario("mx.samples volume sets amp and leaves velocity alone", function()
+  NOTE(60, 100); ADVANCE(0.1); NOTE(60, 0); ADVANCE(0.1)
+  local full = MX_LAST
+  params:set("chorder_mx_vol_pct", 50)
+  NOTE(60, 100); ADVANCE(0.1)
+  assert(MX_LAST and MX_LAST.name == "piano", "instrument should be named by folder")
+  assert(MX_LAST.velocity == full.velocity,
+    "velocity changed with volume: "..tostring(full.velocity).." -> "..tostring(MX_LAST.velocity))
+  assert(math.abs(full.amp - 1) < 1e-9 and math.abs(MX_LAST.amp - 0.5) < 1e-9,
+    "amp should go 1 -> 0.5, got "..tostring(full.amp).." -> "..tostring(MX_LAST.amp))
+  local opts = params:lookup_param("chorder_mx_voice").options
+  assert(#opts == 1 and opts[1] == "piano", "only folders are instruments: "..table.concat(opts, ","))
+end)
+
+scenario("arp random order plays every note once per cycle", function()
+  params:set("arp_out_mode", 3); params:set("arp_midi_out_ch", 5); params:set("arp_material", 1)
+  params:set("arp_order", 5)  -- random
+  params:set("arp_enable", 2)
+  ADVANCE(0.01); NOTE(60, 100); local from = #ON_TIMES + 1
+  ADVANCE(1.5)  -- 12 steps = 4 cycles of a 3-note chord
+  local got = {}
+  for i = from, #ON_TIMES do
+    local ch, n = ON_TIMES[i].key:match("^%d+:(%d+):(%d+)$")
+    if ch == "5" then got[#got + 1] = tonumber(n) % 12 end
+  end
+  assert(#got >= 12, "expected 12 arp notes, got "..#got)
+  for c = 0, 3 do
+    local seen = {}
+    for k = 1, 3 do seen[got[c * 3 + k]] = true end
+    assert(seen[0] and seen[4] and seen[7], "cycle "..(c + 1).." repeated a note")
+  end
+end)
+
+scenario("guitar rake strum slows down", function()
+  params:set("chorder_out_mode", 3); params:set("chorder_strum", 2)
+  params:set("chorder_strum_type", 15)
+  ADVANCE(0.01); local from = #ON_TIMES + 1; NOTE(60, 100)
+  ADVANCE(1.5)
+  local t = {}
+  for i = from, #ON_TIMES do t[#t + 1] = ON_TIMES[i].t end
+  assert(#t == 3, "expected 3 notes, got "..#t)
+  assert(t[3] - t[2] > t[2] - t[1] + 1e-6, "gaps should grow: "..table.concat(t, ","))
 end)
 
 real_print(string.format("%d passed, %d failed", passed, failures))

@@ -41,4 +41,4 @@ every quantize tick.
 ## Tests
 
 `lua5.4 tests/sim/scenarios_test.lua` includes 7 timing scenarios
-(120 BPM, quantize division 1/4 beat = 0.125 s).
+(120 BPM, quantize division 1/16 = 0.125 s).

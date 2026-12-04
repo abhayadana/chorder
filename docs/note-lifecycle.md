@@ -43,6 +43,7 @@ From the repository root, with Lua 5.3 or newer:
 lua tests/voice_lifecycle_test.lua
 lua tests/sim/scenarios_test.lua
 lua tests/chordlib_test.lua
+lua tests/strum_test.lua
 ```
 
 `tests/sim` loads the real `chorder.lua` into a small stand-in for the

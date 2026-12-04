@@ -6,6 +6,7 @@ NOW, TEMPO, LOG = 0, 120, {}
 ON_TIMES = {}   -- {t=seconds, key=...} for every note-on, in order
 SOUNDING = {}   -- "port:ch:note" -> true while a MIDI note is on
 MX_ON = {}      -- "mx:name:note" -> true while an mx.samples voice is on
+MX_LAST = nil   -- name, velocity and amp of the last mx.samples note-on
 
 local SCALES = { Major = {0,2,4,5,7,9,11} }
 package.loaded["musicutil"] = {
@@ -20,7 +21,7 @@ util = {
   clamp = function(v, a, b) return math.max(a, math.min(b, v)) end,
   round = function(x) return math.floor(x + 0.5) end,
   time = function() return NOW end,
-  scandir = function() return {"piano/"} end,
+  scandir = function() return {"piano/", "notes.txt"} end,
   acronym = function(s) return s end,
 }
 _path = { audio = "/nonexistent/" }
@@ -115,7 +116,7 @@ end
 
 -- mx.samples stand-in
 local mxs = { new = function() return {
-  on = function(_, d) MX_ON["mx:"..d.name..":"..d.midi] = true; LOG[#LOG+1] = "on mx:"..d.name..":"..d.midi; ON_TIMES[#ON_TIMES+1] = {t=NOW, key="mx:"..d.name..":"..d.midi} end,
+  on = function(_, d) MX_LAST = {name=d.name, velocity=d.velocity, amp=d.amp}; MX_ON["mx:"..d.name..":"..d.midi] = true; LOG[#LOG+1] = "on mx:"..d.name..":"..d.midi; ON_TIMES[#ON_TIMES+1] = {t=NOW, key="mx:"..d.name..":"..d.midi} end,
   off = function(_, d) MX_ON["mx:"..d.name..":"..d.midi] = nil; LOG[#LOG+1] = "off mx:"..d.name..":"..d.midi end,
 } end }
 function include(path)

@@ -42,7 +42,7 @@ local S = {
 
   -- timing / grid (global clock for the event queue)
   quantize = false, strum_steps = 0, strum_type = 1,
-  tick_div = 1/4, tick_div_str = "1/4", swing_mode = 1, swing_percent = 0,
+  tick_div = 1/4, swing_mode = 1, swing_percent = 0,
   step_unit = 1, step_ms = 20,  -- strum step: 1 = quantize division, 2 = milliseconds
 
   -- chord state
@@ -77,9 +77,7 @@ local S = {
   },
 
   -- Instruments (mx.samples)
-  display_names = {}, canonical_names = {}, folder_names = {}, voice_index = 1, loaded_set = {},
-
-  arp_order_idx = 1,
+  display_names = {}, canonical_names = {}, voice_index = 1,
 
   -- Free Play A (keeps original IDs: free_*)
   freeA = {
@@ -169,75 +167,36 @@ local K = {
     "low-half↑ then high-half↓",
   },
 
-  -- GLOBAL quantize options (used by chord/free clock for event queue)
-  QUANT_DIV_OPTS = {
-    "4/1","3/1","2/1","1/1","1/2","1/3","1/4","1/6","1/8","1/12",
-    "1/16","1/24","1/32","1/48","1/64"
+  -- Divisions as note values (in 4/4: "1/16" is a sixteenth note) with
+  -- their length in beats. The list order matches the old "4/1".."1/64"
+  -- beat-fraction labels, so saved PSETs keep the same length.
+  QUANT_DIVS = {
+    {"1/1 (bar)", 4}, {"1/2.", 3}, {"1/2", 2}, {"1/4", 1}, {"1/8", 1/2},
+    {"1/8T", 1/3}, {"1/16", 1/4}, {"1/16T", 1/6}, {"1/32", 1/8},
+    {"1/32T", 1/12}, {"1/64", 1/16}, {"1/64T", 1/24}, {"1/128", 1/32},
+    {"1/128T", 1/48}, {"1/256", 1/64},
   },
-  QUANT_DIV_MAP  = {
-    ["4/1"]=4/1, ["3/1"]=3/1, ["2/1"]=2/1, ["1/1"]=1/1, ["1/2"]=1/2, ["1/3"]=1/3, ["1/4"]=1/4,
-    ["1/6"]=1/6, ["1/8"]=1/8, ["1/12"]=1/12, ["1/16"]=1/16, ["1/24"]=1/24, ["1/32"]=1/32,
-    ["1/48"]=1/48, ["1/64"]=1/64
-  },
-
-  -- ARP-only divisions (normal + dotted + triplet)
-  ARP_DIV_OPTS = {
-    -- normal
-    "4/1","3/1","2/1","1/1","1/2","1/3","1/4","1/6","1/8","1/12","1/16","1/24","1/32","1/48","1/64",
-    -- dotted
-    "1/2.","1/4.","1/8.","1/16.","1/32.",
-    -- triplet
-    "1/2T","1/4T","1/8T","1/16T","1/32T","1/64T"
-  },
-  ARP_DIV_MAP  = {
-    -- normal
-    ["4/1"]=4/1,   ["3/1"]=3/1,   ["2/1"]=2/1,   ["1/1"]=1/1,
-    ["1/2"]=1/2,   ["1/3"]=1/3,   ["1/4"]=1/4,   ["1/6"]=1/6,
-    ["1/8"]=1/8,   ["1/12"]=1/12, ["1/16"]=1/16, ["1/24"]=1/24,
-    ["1/32"]=1/32, ["1/48"]=1/48, ["1/64"]=1/64,
-    -- dotted (base * 3/2)
-    ["1/2."]=3/4,   ["1/4."]=3/8,   ["1/8."]=3/16,  ["1/16."]=3/32, ["1/32."]=3/64,
-    -- triplets (next-bigger base * 2/3)
-    ["1/2T"]=1/3,  ["1/4T"]=1/6,  ["1/8T"]=1/12, ["1/16T"]=1/24, ["1/32T"]=1/48, ["1/64T"]=1/96,
+  -- Arp: the same 15, then dotted, then triplets (as before).
+  ARP_DIVS_EXTRA = {
+    {"1/8.", 3/4}, {"1/16.", 3/8}, {"1/32.", 3/16}, {"1/64.", 3/32}, {"1/128.", 3/64},
+    {"1/8T", 1/3}, {"1/16T", 1/6}, {"1/32T", 1/12}, {"1/64T", 1/24}, {"1/128T", 1/48}, {"1/256T", 1/96},
   },
 
   WHITE_SET      = { [0]=true,[2]=true,[4]=true,[5]=true,[7]=true,[9]=true,[11]=true },
   WHITE_TO_DEG   = { [0]=1, [2]=2, [4]=3, [5]=4, [7]=5, [9]=6, [11]=7 },
 }
 
--- === Quantize division safety (GLOBAL) ===
-local function ensure_quant_div_tables()
-  if not K.QUANT_DIV_OPTS or not K.QUANT_DIV_MAP then
-    K.QUANT_DIV_OPTS = {
-      "4/1","3/1","2/1","1/1","1/2","1/3","1/4","1/6","1/8","1/12",
-      "1/16","1/24","1/32","1/48","1/64"
-    }
-    K.QUANT_DIV_MAP  = {
-      ["4/1"]=4/1, ["3/1"]=3/1, ["2/1"]=2/1, ["1/1"]=1/1, ["1/2"]=1/2, ["1/3"]=1/3, ["1/4"]=1/4,
-      ["1/6"]=1/6, ["1/8"]=1/8, ["1/12"]=1/12, ["1/16"]=1/16, ["1/24"]=1/24, ["1/32"]=1/32,
-      ["1/48"]=1/48, ["1/64"]=1/64
-    }
+-- Option labels and beat lengths, built once from the tables above.
+K.QUANT_DIV_OPTS, K.QUANT_DIV_BEATS = {}, {}
+for i, d in ipairs(K.QUANT_DIVS) do K.QUANT_DIV_OPTS[i], K.QUANT_DIV_BEATS[i] = d[1], d[2] end
+K.ARP_DIV_OPTS, K.ARP_DIV_BEATS = {}, {}
+for _, list in ipairs({K.QUANT_DIVS, K.ARP_DIVS_EXTRA}) do
+  for _, d in ipairs(list) do
+    K.ARP_DIV_OPTS[#K.ARP_DIV_OPTS + 1] = d[1]
+    K.ARP_DIV_BEATS[#K.ARP_DIV_BEATS + 1] = d[2]
   end
 end
-
--- === ARP division safety ===
-local function ensure_arp_div_tables()
-  if not K.ARP_DIV_OPTS or not K.ARP_DIV_MAP then
-    K.ARP_DIV_OPTS = {
-      "4/1","3/1","2/1","1/1","1/2","1/3","1/4","1/6","1/8","1/12","1/16","1/24","1/32","1/48","1/64",
-      "1/2.","1/4.","1/8.","1/16.","1/32.",
-      "1/2T","1/4T","1/8T","1/16T","1/32T","1/64T"
-    }
-    K.ARP_DIV_MAP  = {
-      ["4/1"]=4/1,   ["3/1"]=3/1,   ["2/1"]=2/1,   ["1/1"]=1/1,
-      ["1/2"]=1/2,   ["1/3"]=1/3,   ["1/4"]=1/4,   ["1/6"]=1/6,
-      ["1/8"]=1/8,   ["1/12"]=1/12, ["1/16"]=1/16, ["1/24"]=1/24,
-      ["1/32"]=1/32, ["1/48"]=1/48, ["1/64"]=1/64,
-      ["1/2."]=3/4,  ["1/4."]=3/8,  ["1/8."]=3/16, ["1/16."]=3/32, ["1/32."]=3/64,
-      ["1/2T"]=1/3,  ["1/4T"]=1/6,  ["1/8T"]=1/12, ["1/16T"]=1/24, ["1/32T"]=1/48, ["1/64T"]=1/96,
-    }
-  end
-end
+local DEFAULT_DIV_INDEX = 7  -- "1/16", a quarter of a beat
 
 -- ===== small utils =====
 local function trim(s) return (s and s:gsub("^%s*(.-)%s*$", "%1")) or "" end
@@ -335,93 +294,64 @@ local MX = (function()
   local function exists(path) local f=io.open(path,"r"); if f then f:close(); return true end; return false end
   local function sanitize_name(s) s = trim(s or ""); s = s:gsub("[/\\]+", ""); return trim(s) end
 
-  local function manifest_name_for_folder(folder)
+  -- Name shown in menus: the manifest's name if it has one, else the folder.
+  local function display_name_for_folder(folder)
     local fpath = BASE .. "/" .. folder .. "/manifest.lua"
-    if not exists(fpath) then return sanitize_name(folder) end
-    local ok, ret = pcall(dofile, fpath)
-    if ok and type(ret)=="table" then
-      if type(ret.name)=="string" and ret.name~="" then return sanitize_name(ret.name) end
-      if ret.info and type(ret.info.name)=="string" then return sanitize_name(ret.info.name) end
-      if ret.meta and type(ret.meta.name)=="string" then return sanitize_name(ret.meta.name) end
+    if exists(fpath) then
+      local ok, ret = pcall(dofile, fpath)
+      if ok and type(ret)=="table" then
+        if type(ret.name)=="string" and ret.name~="" then return sanitize_name(ret.name) end
+        if ret.info and type(ret.info.name)=="string" then return sanitize_name(ret.info.name) end
+        if ret.meta and type(ret.meta.name)=="string" then return sanitize_name(ret.meta.name) end
+      end
     end
-    return sanitize_name(folder)
+    return sanitize_name(folder:gsub("_", " "))
   end
 
+  -- mx.samples names each instrument by its folder, so the folder name is
+  -- what we send. Only directories count; mx.samples loads them all itself.
   local function scan_instruments()
     local entries = util.scandir(BASE) or {}
     local tmp = {}
     for _, e in ipairs(entries) do
-      if e:sub(1,1) ~= "." then
-        local canon = manifest_name_for_folder(e)
-        table.insert(tmp, {display=canon, canon=canon, folder=e})
+      if e:sub(1,1) ~= "." and e:sub(-1) == "/" then
+        local folder = e:sub(1, -2)
+        table.insert(tmp, {display=display_name_for_folder(folder), canon=folder})
+        -- Folders added since launch: mx.samples skips ones it already has.
+        if S.mx and S.mx.add_folder then pcall(function() S.mx:add_folder(BASE .. "/" .. e) end) end
       end
     end
     table.sort(tmp, function(a,b) return a.display:lower() < b.display:lower() end)
-    S.display_names, S.canonical_names, S.folder_names = {}, {}, {}
+    S.display_names, S.canonical_names = {}, {}
     for i,rec in ipairs(tmp) do
       S.display_names[i]   = rec.display
       S.canonical_names[i] = rec.canon
-      S.folder_names[i]    = rec.folder
     end
     print("Found "..tostring(#S.display_names).." mx.samples instrument(s).")
   end
 
-  local function load_folder_into_helper(folder)
-    if not folder or folder=="" then return false end
-    if S.loaded_set[lower(folder)] then return true end
-    local path = BASE .. "/" .. folder
-    local ok = false
-    if S.mx and S.mx.load_folder then ok = pcall(function() S.mx:load_folder(path) end)
-    elseif S.mx and S.mx.add_folder then ok = pcall(function() S.mx:add_folder(path) end) end
-    if ok then S.loaded_set[lower(folder)] = true; print("mx.samples: loaded '"..folder.."'"); return true
-    else print("mx.samples: failed to load '"..folder.."' at "..path); return false end
-  end
-
-  local function ensure_selected_loaded(index)
-    local folder = S.folder_names[index or S.voice_index]
-    if folder then load_folder_into_helper(folder) end
-  end
-
-  local function mx_on_safe_chord(canon_name, midi_note, vel127)
+  -- mx.samples reads d.amp after it has applied its velocity curve to
+  -- d.velocity, so amp is worked out at that moment: mx.samples' own amp
+  -- param, times the curved velocity (as mx.samples does itself), times
+  -- this lane's volume.
+  local function mx_on(label, canon_name, midi_note, vel127, vol_pct)
     canon_name = canon_name or ""; if canon_name=="" then return end
-    local ok, err = pcall(function()
-      S.mx:on({
-        name = canon_name, midi = midi_note, velocity = util.clamp(vel127,1,127),
-        amp = S.mx_vol_pct / 100, gain = S.mx_vol_pct / 100
-      })
-    end)
-    if not ok then print("mx:on error: "..tostring(err).." (name='"..canon_name.."')") end
-  end
-
-  local function mx_on_safe_freeL(canon_name, midi_note, vel127, lane_vol_pct)
-    canon_name = canon_name or ""; if canon_name=="" then return end
-    local ok, err = pcall(function()
-      S.mx:on({
-        name = canon_name, midi = midi_note, velocity = util.clamp(vel127,1,127),
-        amp = (lane_vol_pct or 100) / 100, gain = (lane_vol_pct or 100) / 100
-      })
-    end)
-    if not ok then print("mx:on error (free lane): "..tostring(err).." (name='"..canon_name.."')") end
-  end
-
-  local function mx_on_safe_arp(canon_name, midi_note, vel127)
-    canon_name = canon_name or ""; if canon_name=="" then return end
-    local ok, err = pcall(function()
-      S.mx:on({
-        name = canon_name, midi = midi_note, velocity = util.clamp(vel127,1,127),
-        amp = S.arp_mx_vol_pct / 100, gain = S.arp_mx_vol_pct / 100
-      })
-    end)
-    if not ok then print("mx:on (arp) error: "..tostring(err).." (name='"..canon_name.."')") end
+    local d = { name = canon_name, midi = midi_note, velocity = util.clamp(vel127,1,127) }
+    setmetatable(d, { __index = function(t, k)
+      if k ~= "amp" then return nil end
+      local amp = pget("mxsamples_amp", 1) or 1
+      if (pget("mxsamples_scale_velocity", 4) or 4) < 4 then amp = amp * rawget(t, "velocity") / 127 end
+      return amp * (vol_pct or 100) / 100
+    end })
+    local ok, err = pcall(function() S.mx:on(d) end)
+    if not ok then print("mx:on error"..label..": "..tostring(err).." (name='"..canon_name.."')") end
   end
 
   return {
     scan = scan_instruments,
-    ensure_loaded = ensure_selected_loaded,
-    load_folder = load_folder_into_helper,
-    on_chord = mx_on_safe_chord,
-    on_freeL = mx_on_safe_freeL,
-    on_arp   = mx_on_safe_arp,
+    on_chord = function(c, n, v) mx_on("", c, n, v, S.mx_vol_pct) end,
+    on_freeL = function(c, n, v, vol) mx_on(" (free lane)", c, n, v, vol) end,
+    on_arp   = function(c, n, v) mx_on(" (arp)", c, n, v, S.arp_mx_vol_pct) end,
     off      = function(canon_name, midi_note)
       if not canon_name or canon_name=="" then return end
       local ok, err = pcall(function() S.mx:off({ name = canon_name, midi = midi_note }) end)
@@ -603,19 +533,34 @@ local Arp = (function()
     ["random no-repeat first"]=10,["random stable ends"]=11,
   }
 
+  local function basics_stype()
+    if A.cur_pat and A.cur_pat.use_order then
+      return params:get("arp_order") or 1
+    end
+    local ord_name = (A.cur_pat and A.cur_pat.legacy) or "up"
+    return LEGACY_TO_STRUM_IDX[ord_name] or 1
+  end
+
+  -- The order for the current cycle. It is built once per cycle (so a
+  -- random order plays every note once before it reshuffles) and again
+  -- when the shape or the number of notes changes.
+  local function cycle_order(step_i)
+    local n, stype = #A.notes_buf, basics_stype()
+    local c = A.ord_cache
+    local at_cycle_start = c and #c.ord > 0 and ((step_i - 1) % #c.ord == 0) and c.built_at ~= step_i
+    if not c or c.n ~= n or c.stype ~= stype or at_cycle_start then
+      local ord
+      ord, A.ord_state = Strum.make(n, stype, A.ord_state)
+      A.ord_cache = { n = n, stype = stype, ord = ord or {}, built_at = step_i }
+    end
+    return A.ord_cache.ord
+  end
+
   local function basics_next_note(step_i)
     if not A.notes_buf or #A.notes_buf == 0 then make_material() end
     if not A.notes_buf or #A.notes_buf == 0 then return nil end
 
-    local stype
-    if A.cur_pat and A.cur_pat.use_order then
-      stype = params:get("arp_order") or 1
-    else
-      local ord_name = (A.cur_pat and A.cur_pat.legacy) or "up"
-      stype = LEGACY_TO_STRUM_IDX[ord_name] or 1
-    end
-
-    local ord = select(1, Strum.make(#A.notes_buf, stype, A.ord_state)) or {}
+    local ord = cycle_order(step_i)
     if #ord == 0 then return nil end
 
     local idx = ord[((step_i-1) % #ord) + 1]
@@ -677,13 +622,11 @@ local Arp = (function()
     local pat = (random_on and PatternLib.RAND(A.pat_genre))
                  or PatternLib.GET(A.pat_genre, A.pat_index)
     A.cur_pat = pat
-    if pat then print("ARP pattern: "..(pat.name or "(unnamed)")) end
   end
 
   -- ARP timing: steps sit on the clock's beat grid (normal, dotted, triplet).
   local function arp_div()
-    local opt = K.ARP_DIV_OPTS[params:get("arp_div") or 1] or "1/4"
-    return K.ARP_DIV_MAP[opt] or 1/4
+    return K.ARP_DIV_BEATS[params:get("arp_div") or DEFAULT_DIV_INDEX] or 1/4
   end
   -- Straight (unswung) step length in seconds, for gates and ratchets.
   local function step_seconds()
@@ -702,8 +645,8 @@ local Arp = (function()
     local step_r = 1
     if A.cur_pat.basics then
       if (params:get("arp_retrack")==2) then
-        local ord = select(1, Strum.make(math.max(#A.notes_buf,1), (params:get("arp_order") or 1), A.ord_state)) or {}
-        if (#A.notes_buf > 0) and ((A.step_i-1) % math.max(#ord,1) == 0) then make_material() end
+        local cycle = A.ord_cache and #A.ord_cache.ord or 0
+        if (#A.notes_buf > 0) and cycle > 0 and ((A.step_i-1) % cycle == 0) then make_material() end
       end
       if math.random() <= gprob then
         n = basics_next_note(A.step_i)
@@ -757,7 +700,6 @@ local Arp = (function()
     A.step_i = A.step_i + 1
   end
 
-  private = {}
   local function should_play()
     local freerun = (params:get("arp_free_run") or 1) == 2
     local latch = pget("arp_trigger_mode", 1) == 2 and A.latched
@@ -840,7 +782,6 @@ local Arp = (function()
     if rebind_midi_in_if_needed then rebind_midi_in_if_needed() end
   end
 
-  private = {}
 
   local function set_genre_idx(i)
     local genres = (function() local t={} for _,g in ipairs(PatternLib.GENRES) do t[#t+1]=g end; table.sort(t); return t end)()
@@ -865,12 +806,11 @@ end)()
 local OUT_OPTS = {"mx.samples", "mx.samples + MIDI", "MIDI"}
 local function want_mx()   local mval = params:get(S.out_mode_param) or 1; return (mval==1) or (mval==2) end
 local function want_midi() local mval = params:get(S.out_mode_param) or 1; return (mval==2) or (mval==3) end
-local function mx_scaled_vel(v) local scaled = math.floor((v or 100) * (S.mx_vol_pct / 100)); return util.clamp(scaled, 1, 127) end
 
 local function fanout_note_on(canon, note, vel, owner)
   if want_mx() then
     emit_mx("chord", owner, canon, note,
-      function() MX.on_chord(canon, note, mx_scaled_vel(vel)) end)
+      function() MX.on_chord(canon, note, vel) end)
   end
   if want_midi() then
     emit_midi("chord", owner, S.midi.out, S.midi.out_port, S.midi.channel,
@@ -940,8 +880,8 @@ local Free = (function()
   end
 
   local function make_order(L, count)
-    local tmp_state = { alt_flip=false, last_first=nil, last_last=nil }
-    local ord = select(1, Strum.make(count, L.strum_type, tmp_state))
+    local ord
+    ord, L.strum_state = Strum.make(count, L.strum_type, L.strum_state)
     return ord or {}
   end
 
@@ -949,6 +889,7 @@ local Free = (function()
     local offs = Feel.step_offsets_one_index(
       m, L.strum_steps or 0, L.timing_shape or 1, L.timing_amt or 50, L.timing_skip_steps or 1
     )
+    offs = Strum.shape_offsets(L.strum_type, offs)
     if (L.swing_mode or 1) == 2 and (L.swing_pct or 0) > 0 then
       local s = util.clamp(L.swing_pct, 0, 75) / 100
       local skew_steps = math.floor((L.strum_steps or 0) * s + 0.5)
@@ -1067,6 +1008,7 @@ local function schedule_chord_strum_pass(canon, chord, incoming_vel, id, tid, cy
     params:get("chorder_timing_amt")   or 50,
     params:get("chorder_timing_skip_steps") or 1
   )
+  offs = Strum.shape_offsets(S.strum_type, offs)
 
   local sorted = (function(t) local c={}; for i,n in ipairs(t) do c[i]=n end; table.sort(c); return c end)(chord)
   local idx_in_sorted = {}; for i,n in ipairs(sorted) do if idx_in_sorted[n]==nil then idx_in_sorted[n]=i end end
@@ -1089,6 +1031,7 @@ local function schedule_chord_strum_pass(canon, chord, incoming_vel, id, tid, cy
       params:get("chorder_accent") or 1,
       params:get("chorder_accent_amt") or 0
     )
+    v = util.clamp(v + Strum.vel_delta(S.strum_type, k), 1, 127)
     local s0 = offs[k] or 0
     local s  = s0 + math.random(0, S.humanize_steps_max or 0)
     pass_last = math.max(pass_last, s + (flam_on and (flam_cnt*flam_space) or 0))
@@ -1207,15 +1150,12 @@ local function free_handle_note_on(L, in_note, in_vel)
     return
   end
 
-  local save_voicing, save_add = S.voicing, S.add_bass
-  S.voicing, S.add_bass = L.voicing, (L.add_bass == 2)
   local notes, qual, name_root_midi, info = chordlib.build_chord{
     scale=sc, base_midi=base, degree=deg,
     chord_type=L.chord_type, inversion=L.inversion, spread=L.spread,
     sus_mode=L.sus_mode, voicing_mode=L.voicing, add_bass=(L.add_bass == 2),
     last_voiced_notes=nil, last_bass_note=nil
   }
-  S.voicing, S.add_bass = save_voicing, save_add
 
   table.sort(notes)
   local ord = (#notes > 1 and L.strum_steps > 0) and Free.make_order(L, #notes) or (function(n) local t={} for i=1,n do t[i]=i end; return t end)(#notes)
@@ -1238,6 +1178,7 @@ local function free_handle_note_on(L, in_note, in_vel)
       L.accent or 1,
       L.accent_amt or 0
     )
+    v = util.clamp(v + Strum.vel_delta(L.strum_type, k), 1, 127)
     Sched.run(tl, s, function()
       if L.hold_tokens[in_note] == tid then Free.fanout_on(L, fcanon, n, v, tid) end
     end)
@@ -1668,7 +1609,6 @@ setup_midi_in = function(param_index)
           if m then mod_arm(m, true) end
         else
           local deg = K.WHITE_TO_DEG[pc]
-          MX.ensure_loaded(S.voice_index)
           handle_note_on(canon, msg.note, chord_vel, deg, id)
         end
       end
@@ -1842,7 +1782,7 @@ local function add_io_section(default_midi_in_index)
     div("I/O · Instruments (Chord)"),
     function()
       params:add_option("chorder_mx_voice", "mx.samples", (#S.display_names>0 and S.display_names or {"(no packs)"}), 1)
-      params:set_action("chorder_mx_voice", function(i) panic_all_outputs(); S.voice_index = i; MX.ensure_loaded(i); redraw() end)
+      params:set_action("chorder_mx_voice", function(i) panic_all_outputs(); S.voice_index = i; redraw() end)
     end,
     function()
       params:add_trigger("chorder_refresh_voices", "refresh instrument list")
@@ -1963,11 +1903,9 @@ local function add_timing_section()
       params:set_action("chorder_quantize", function(i) S.quantize = (i==2); redraw() end)
     end,
     function()
-      ensure_quant_div_tables(); safe_add_option("chorder_quant_div", "quantize division", K.QUANT_DIV_OPTS, 7)
+      safe_add_option("chorder_quant_div", "quantize division", K.QUANT_DIV_OPTS, DEFAULT_DIV_INDEX)
       params:set_action("chorder_quant_div", function(i)
-        ensure_quant_div_tables()
-        S.tick_div_str = K.QUANT_DIV_OPTS[i] or "1/4"
-        S.tick_div = K.QUANT_DIV_MAP[S.tick_div_str] or 1/4
+        S.tick_div = K.QUANT_DIV_BEATS[i] or 1/4
         redraw()
       end)
     end,
@@ -2075,7 +2013,7 @@ local function add_free_lane_section(L, defaults)
     end,
     function()
       params:add_option(L.id_prefix.."_mx_voice", "mx.samples", (#S.display_names>0 and S.display_names or {"(no packs)"}), 1)
-      params:set_action(L.id_prefix.."_mx_voice", function(i) panic_all_outputs(); L.voice_index = i; MX.ensure_loaded(i); redraw() end)
+      params:set_action(L.id_prefix.."_mx_voice", function(i) panic_all_outputs(); L.voice_index = i; redraw() end)
     end,
 
     div(L.label.." · MIDI Out"),
@@ -2188,7 +2126,7 @@ local function add_arp_section()
     end,
     function()
       params:add_option("arp_mx_voice", "mx.samples", (#S.display_names>0 and S.display_names or {"(no packs)"}), 1)
-      params:set_action("arp_mx_voice", function(i) Arp.silence(); MX.ensure_loaded(i) end)
+      params:set_action("arp_mx_voice", function(_) Arp.silence() end)
     end,
     function()
       params:add_option("arp_midi_out_dev", "MIDI out", S.midi.devices, 1)
@@ -2205,10 +2143,7 @@ local function add_arp_section()
 
     div("ARP · Timing"),
     function()
-      ensure_arp_div_tables()
-      local function idx_of(tbl, val) for i,v in ipairs(tbl) do if v==val then return i end end return 1 end
-      local def_idx = idx_of(K.ARP_DIV_OPTS, "1/4")
-      safe_add_option("arp_div", "division", K.ARP_DIV_OPTS, def_idx)
+      safe_add_option("arp_div", "division", K.ARP_DIV_OPTS, DEFAULT_DIV_INDEX)
     end,
     function() params:add_option("arp_swing_mode", "swing mode", {"grid","swing %"}, 1) end,
     function() params:add_number("arp_swing_pct", "swing %", 0, 75, 0) end,
@@ -2260,7 +2195,6 @@ local function add_arp_section()
     div("ARP · Order (Basics only)"),
     function()
       params:add_option("arp_order", "order", K.STRUM_OPTS, 1)
-      params:set_action("arp_order", function(i) S.arp_order_idx = i end)
     end,
 
     div("ARP · Feel / Humanize"),
@@ -2340,7 +2274,6 @@ function init()
   recompute_root_midi()
   S.ui_clock = clock.run(ui_loop)
 
-  MX.ensure_loaded(S.voice_index)
   MIDI.setup_out(params:get(S.midi.out_dev_param) or 1)
   Free.setup_midi_out(S.freeA, params:get(S.freeA.midi_out_dev_param) or 1)
   Free.setup_midi_out(S.freeB, params:get(S.freeB.midi_out_dev_param) or 1)

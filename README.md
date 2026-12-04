@@ -5,6 +5,7 @@ See [Note lifecycle and panic](docs/note-lifecycle.md) for how notes are release
 what panic does, and how to run the tests.
 See [Timing](docs/timing.md) for strum step length in ms, swing, quantize and the beat-locked arp.
 See [Harmony](docs/harmony.md) for chord names, pentatonic scales, transpose, added bass and arp pattern degrees.
+See [Cleanup notes](docs/cleanup.md) for strum shapes, mx.samples volume and naming, and division labels.
 
 - Lanes / voices
    - Three performance lanes: **Chord** (main), **Free Play A**, and **Free Play B**
@@ -43,22 +44,22 @@ See [Harmony](docs/harmony.md) for chord names, pentatonic scales, transpose, ad
       - Outside-in: alternate the edges inward
       - Bass-bounce: Keep returning to lowest note
       - Treble-bounce: Mirror of bass-bounce from the highest note
-      - Random (no repeat first): Random order each cycle, but forbid immediate repeats of the previous cycle’s first note (also no back-to-back duplicates within the cycle)
+      - Random (no repeat first): Random order, but never starting on the note the previous strum started on
       - Random (stable ends): Anchor first and last hits, randomize only the middle notes
-      - Edge-kiss: Rapid outer-pair tap with tiny rebound inward, biased to keep returning to the edges
-      - Ping-pair: Move in adjacent pairs with a serpentine: (1,2), (3,4), … (then) (N,N-1), (N-2,N-3)…; each pair is lightly rolled
-      - Arp-chunk 2-3: Ascend in 2-note then 3-note chunks, repeating that 2/3 cadence: 1,2 | 3,4,5 | 6,7 | 8,9,10 ... (wrap if N < 5)
-      - Guitar-rake: Fast low→high rake with slight decel and velocity falloff (classic strummed guitar upstroke vibe)
-      - Harp-gliss split: Play the lower half quickly upwards, then the upper half quickly upwards
+      - Edge-kiss: Outside-in, then a last tap on both edges: 1,N,2,N-1,…,1,N
+      - Ping-pair: Adjacent pairs from the top down, each pair rolled upward: (N-1,N), (N-3,N-2), …
+      - Arp-chunk 2-3: Ascend in 2-note then 3-note chunks with a pause between chunks: 1,2 | 3,4,5 | 6,7 …
+      - Guitar-rake: Low→high rake whose gaps grow towards the top, with velocity falling 6 per note
+      - Harp-gliss split: Lower half upwards, a pause, then the upper half upwards
       - Arp-chunk 2-3 (down): Descending version of 2-3 chunks
-      - Guitar-rake (down): High→low rake with slight decel and velocity falloff (downstroke)
-      - Harp-gliss interleaved: Alternate halves like two hands trading, but both halves move inward each time (smoother than outside-in due to gliss timing)
-      - Bass-random: Pick random notes but with a strong bias to hit the lowest note frequently (acts like a bass ostinato with flurries above)
-      - Top-random: Random with a strong bias toward the highest note (sparkly top with occasional dips)
-      - Outer random → mid: Start with outer notes chosen at random, then progressively bias toward the center; probability shifts from edges → middle across the phrase
+      - Guitar-rake (down): High→low rake with the same slow-down and velocity falloff (downstroke)
+      - Harp-gliss interleaved: Two hands trading, upper hand first, both rising: 3,1,4,2 for four notes
+      - Bass-random: Return to the lowest note between each random upper note: 1,x,1,y,1,z
+      - Top-random: Return to the highest note between each random lower note
+      - Outer random → mid: Both edges in random order, then the middle notes, working inward from a random side each time
       - Weave lo→hi: A rising serpentine: 1,2,1,3,2,4,3,5 ... (small backsteps while generally climbing)
       - Weave hi→lo: Mirror: N,N-1,N,N-2,N-1,N-3 ... (small backsteps while generally falling)
-      - Inside-out (alt): Start near center; strictly alternate sides as you expand outward
+      - Inside-out (alt): Start near center and alternate sides outward; the starting side flips on every strum (center-out always starts to the right)
       - Inside-out (random): Inside-out expansion but choose left/right randomly at each outward step
       - Odds then evens: Hit odd indices low→high, then even indices low→high: 1,3,5,..., 2,4,6,...
       - Evens then odds: The inverse ordering of Odds then evens
