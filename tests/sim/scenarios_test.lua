@@ -170,5 +170,58 @@ scenario("arp can start immediately on the key press", function()
   expect_times(ON_AT(from), {0.1, 0.25, 0.375, 0.5}, "immediate arp")
 end)
 
+
+-- ---- harmony (arp patterns over the held chord)
+
+-- Selects an arp pattern by genre and name, with MIDI out on channel 5.
+local function arp_pattern(genre, name)
+  params:set("arp_out_mode", 3); params:set("arp_midi_out_ch", 5)
+  local function idx(id, want)
+    for i, o in ipairs(params:lookup_param(id).options) do if o == want then return i end end
+    error("no option "..want.." in "..id)
+  end
+  params:set("arp_pat_genre", idx("arp_pat_genre", genre))
+  params:set("arp_pat_name", idx("arp_pat_name", name))
+  params:set("arp_enable", 2)
+end
+-- Note names of channel-5 note-ons since index `from`, in order.
+local NAMES = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"}
+local function arp_notes(from)
+  local out = {}
+  for i = from, #ON_TIMES do
+    local ch, n = ON_TIMES[i].key:match("^%d+:(%d+):(%d+)$")
+    if ch == "5" then out[#out + 1] = NAMES[(tonumber(n) % 12) + 1] end
+  end
+  return table.concat(out, " ")
+end
+
+scenario("arp pattern degrees follow the held chord", function()
+  arp_pattern("Jazz", "jazz · 1-3-5-7")
+  ADVANCE(0.01); NOTE(62, 100); local from = #ON_TIMES + 1  -- D key = Dm
+  ADVANCE(0.5)
+  local got = arp_notes(from)
+  assert(got == "D F A C", "expected Dm7 tones, got ["..got.."]")
+end)
+
+scenario("arp pattern degrees can stay on the key", function()
+  arp_pattern("Jazz", "jazz · 1-3-5-7"); params:set("arp_degrees", 2)
+  ADVANCE(0.01); NOTE(62, 100); local from = #ON_TIMES + 1
+  ADVANCE(0.5)
+  local got = arp_notes(from)
+  assert(got == "C E G B", "expected key degrees, got ["..got.."]")
+end)
+
+scenario("pattern ratchets multiply the global ratchet", function()
+  arp_pattern("Jazz", "jazz · 1-3-5-7 · x2")
+  ADVANCE(0.01); NOTE(60, 100); local from = #ON_TIMES + 1
+  ADVANCE(0.6)  -- four steps (0.125 .. 0.5 s), each hit twice
+  local n1 = select(2, arp_notes(from):gsub("%S+", ""))
+  assert(n1 == 8, "x2 pattern: expected 8 hits in 4 steps, got "..n1)
+  params:set("arp_step_ratchet", 2); from = #ON_TIMES + 1
+  ADVANCE(0.5)  -- the next four steps, each hit four times
+  local n2 = select(2, arp_notes(from):gsub("%S+", ""))
+  assert(n2 == 16, "x2 pattern with global x2: expected 16 hits, got "..n2)
+end)
+
 real_print(string.format("%d passed, %d failed", passed, failures))
 if failures > 0 then os.exit(1) end

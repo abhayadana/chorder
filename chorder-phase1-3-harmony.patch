@@ -1,0 +1,748 @@
+diff --git a/README.md b/README.md
+index f824700..dcc86c1 100644
+--- a/README.md
++++ b/README.md
+@@ -4,6 +4,7 @@ A four-voice chord-based instrument for Monome Norns.
+ See [Note lifecycle and panic](docs/note-lifecycle.md) for how notes are released,
+ what panic does, and how to run the tests.
+ See [Timing](docs/timing.md) for strum step length in ms, swing, quantize and the beat-locked arp.
++See [Harmony](docs/harmony.md) for chord names, pentatonic scales, transpose, added bass and arp pattern degrees.
+ 
+ - Lanes / voices
+    - Three performance lanes: **Chord** (main), **Free Play A**, and **Free Play B**
+diff --git a/chorder.lua b/chorder.lua
+index 39cd875..6813cc5 100644
+--- a/chorder.lua
++++ b/chorder.lua
+@@ -641,17 +641,27 @@ local Arp = (function()
+     return util.clamp(base + o*12 + tr, 0, 127)
+   end
+ 
++  -- Pattern degree -> note. Degree 1 is the held chord's root
++  -- ("chord root") or the key's tonic ("key"). Higher degrees walk up the
++  -- scale from there, and the octave closest to the register target wins.
+   local function degree_to_midi(deg, oct_off)
+     local sc = scale128()
+     if not sc or #sc==0 then return nil end
+     local tr_oct = (params:get("arp_transpose_oct") or 0) * 12
+     local target = (S.last_bass_note or S.root_midi) + 12*(oct_off or 0) + 12 + tr_oct
++    local n_oct = chordlib.scale_size(sc)
++    local from_chord = pget("arp_degrees", 1) == 1 and S.last_chord_root ~= nil
++    local root_pc = from_chord and (S.last_chord_root % 12) or (sc[1] % 12)
++    local shift = from_chord and (S.last_chord_shift or 0) or 0
+     local best, bestdiff = nil, 1e9
+-    for i,n in ipairs(sc) do
+-      local d = 1 + ((i-1) % 7)
+-      if d == deg then
+-        local diff = math.abs(n - target)
+-        if diff < bestdiff then best, bestdiff = n, diff end
++    for i = 1, #sc do
++      if sc[i] % 12 == root_pc then
++        local j = i + (deg - 1)
++        if j >= 1 and j <= #sc then
++          local n = sc[j] + shift
++          local diff = math.abs(n - target)
++          if diff < bestdiff then best, bestdiff = n, diff end
++        end
+       end
+     end
+     return best and util.clamp(best, 0, 127) or nil
+@@ -689,6 +699,7 @@ local Arp = (function()
+     local gprob = (params:get("arp_step_prob") or 100) / 100
+ 
+     local n = nil
++    local step_r = 1
+     if A.cur_pat.basics then
+       if (params:get("arp_retrack")==2) then
+         local ord = select(1, Strum.make(math.max(#A.notes_buf,1), (params:get("arp_order") or 1), A.ord_state)) or {}
+@@ -706,6 +717,7 @@ local Arp = (function()
+         local is_rest = st.rest or (math.random() > prob)
+         if not is_rest and st.d then
+           n = degree_to_midi(util.clamp(st.d,1,7), st.oct or 0)
++          step_r = math.max(1, math.floor(st.r or 1))
+         end
+       end
+     end
+@@ -724,7 +736,8 @@ local Arp = (function()
+       local vel2 = util.clamp(vel_base + math.random(-hvel, hvel), 1, 127)
+ 
+       local rglob = params:get("arp_step_ratchet") or 1
+-      local rat_total = math.max(1, math.floor(rglob))
++      -- Pattern ratchet (x2, x3 variants) times the global ratchet, capped at 16.
++      local rat_total = math.min(16, math.max(1, math.floor(rglob)) * step_r)
+       local rat_prob = (params:get("arp_ratchet_prob") or 100) / 100
+       local sub_wait = wait / rat_total
+       local sub_dur  = sub_wait * frac
+@@ -1010,6 +1023,7 @@ local function panic_all_outputs()
+   hard_all_off()
+   S.chord_hold_tokens, S.chord_active = {}, {}
+   S.last_voiced_notes, S.last_bass_note, S.last_chord_name = nil, nil, nil
++  S.last_chord_root, S.last_chord_shift = nil, 0
+   for _,L in ipairs({S.freeA, S.freeB}) do
+     L.hold_tokens, L.active_map, L.chord_active = {}, {}, {}
+     L.last_name = nil
+@@ -1029,16 +1043,16 @@ end
+ local function build_chord_and_symbol(root_note, deg)
+   local sc = scale128()
+   local eff_ct, eff_sus, eff_bass = mod_effective_build()
+-  local spread = S.spread
+-  local notes, qual, name_root_midi = chordlib.build_chord{
++  local transpose = S.spread
++  local notes, qual, name_root_midi, info = chordlib.build_chord{
+     scale = sc, base_midi = root_note, degree = deg,
+-    chord_type = eff_ct, inversion = S.inversion, spread = spread,
++    chord_type = eff_ct, inversion = S.inversion, spread = transpose,
+     sus_mode = eff_sus, voicing_mode = S.voicing, add_bass = eff_bass,
+     last_voiced_notes = S.last_voiced_notes, last_bass_note = S.last_bass_note
+   }
+   local symbol = chordlib.symbol_for(notes, qual, name_root_midi, {
+     chord_type = eff_ct, sus_mode = eff_sus, inversion = S.inversion,
+-    voicing_mode = S.voicing, add_bass = eff_bass, spread = spread
++    voicing_mode = S.voicing, add_bass = eff_bass, info = info
+   })
+   return notes, symbol, qual, name_root_midi
+ end
+@@ -1124,13 +1138,19 @@ end
+ local function handle_note_on(canon, root_note, vel, deg, id)
+   handle_note_off(id)
+   local _, _, _, eff_mono = mod_effective_build()
+-  local chord, symbol
++  local chord, symbol, name_root
+   if eff_mono then
+     chord, symbol = {root_note}, midi_to_name_oct(root_note)
+   else
+-    chord, symbol = build_chord_and_symbol(root_note, deg)
++    chord, symbol, _, name_root = build_chord_and_symbol(root_note, deg)
+   end
+   if not chord or #chord == 0 then return end
++  -- The arp counts pattern degrees from this root (scale note + transpose).
++  if name_root then
++    S.last_chord_root, S.last_chord_shift = name_root - S.spread, S.spread
++  else
++    S.last_chord_root, S.last_chord_shift = nil, 0
++  end
+   S.last_voiced_notes = {table.unpack(chord)}
+   S.last_bass_note = chord[1]
+   S.chord_active[id] = {table.unpack(chord)}
+@@ -1175,7 +1195,7 @@ local function free_handle_note_on(L, in_note, in_vel)
+     base = sc[util.clamp(i_deg, 1, #sc)]
+   else
+     local qn, qi = chordlib.quantize_to_scale(sc, in_note)
+-    deg = 1 + ((qi - 1) % 7)
++    deg = chordlib.degree_of_index(sc, qi)
+     base = qn
+   end
+   base = util.clamp(base + 12 * (L.transpose_oct or 0), 0, 127)
+@@ -1189,7 +1209,7 @@ local function free_handle_note_on(L, in_note, in_vel)
+ 
+   local save_voicing, save_add = S.voicing, S.add_bass
+   S.voicing, S.add_bass = L.voicing, (L.add_bass == 2)
+-  local notes, qual, name_root_midi = chordlib.build_chord{
++  local notes, qual, name_root_midi, info = chordlib.build_chord{
+     scale=sc, base_midi=base, degree=deg,
+     chord_type=L.chord_type, inversion=L.inversion, spread=L.spread,
+     sus_mode=L.sus_mode, voicing_mode=L.voicing, add_bass=(L.add_bass == 2),
+@@ -1240,7 +1260,7 @@ local function free_handle_note_on(L, in_note, in_vel)
+ 
+   local symbol = chordlib.symbol_for(notes, qual, name_root_midi, {
+     chord_type=L.chord_type, sus_mode=L.sus_mode, inversion=L.inversion,
+-    voicing_mode=L.voicing, add_bass=(L.add_bass == 2), spread=L.spread
++    voicing_mode=L.voicing, add_bass=(L.add_bass == 2), info=info
+   })
+   L.last_name = symbol
+   L.last_time = util.time()
+@@ -1897,7 +1917,7 @@ local function add_setup_section()
+       params:set_action("chorder_inversion", function(v) S.inversion = util.clamp(v,0,3); redraw() end)
+     end,
+     function()
+-      params:add_number("chorder_spread", "spread (semitones)", -24, 24, S.spread)
++      params:add_number("chorder_spread", "transpose (semitones)", -24, 24, S.spread)
+       params:set_action("chorder_spread", function(v) S.spread = util.round(v); redraw() end)
+     end,
+ 
+@@ -2078,7 +2098,7 @@ local function add_free_lane_section(L, defaults)
+     function() params:add_option(L.id_prefix.."_chord_type", "chord type", {"triad","7th","9th"}, L.chord_type); params:set_action(L.id_prefix.."_chord_type", function(i) L.chord_type = i end) end,
+     function() params:add_option(L.id_prefix.."_sus_mode", "third handling", {"normal","sus2","sus4"}, L.sus_mode); params:set_action(L.id_prefix.."_sus_mode", function(i) L.sus_mode = i end) end,
+     function() params:add_number(L.id_prefix.."_inversion", "inversion (0-3)", 0, 3, L.inversion); params:set_action(L.id_prefix.."_inversion", function(v) L.inversion = util.clamp(v,0,3) end) end,
+-    function() params:add_number(L.id_prefix.."_spread", "spread (semitones)", -24, 24, L.spread); params:set_action(L.id_prefix.."_spread", function(v) L.spread = util.round(v) end) end,
++    function() params:add_number(L.id_prefix.."_spread", "transpose (semitones)", -24, 24, L.spread); params:set_action(L.id_prefix.."_spread", function(v) L.spread = util.round(v) end) end,
+     function()
+       params:add_option(L.id_prefix.."_voicing", "voicing",
+         {"none","drop-2","drop-3","drop-2&4","drop-1","open","wide","quartal","quintal","nearest","smooth"}, L.voicing)
+@@ -2230,6 +2250,7 @@ local function add_arp_section()
+       params:add_option("arp_pat_random_on_chord", "new random each chord", {"off","on"}, 1)
+       params:set_action("arp_pat_random_on_chord", function(i) Arp.set_rand(i) end)
+     end,
++    function() params:add_option("arp_degrees", "pattern degrees from", {"chord root","key"}, 1) end,
+ 
+     div("ARP · Pitch/Range (Basics only)"),
+     function() params:add_number("arp_transpose_oct", "transpose (oct)", -4, 4, 0) end,
+diff --git a/docs/harmony.md b/docs/harmony.md
+new file mode 100644
+index 0000000..27b9dd2
+--- /dev/null
++++ b/docs/harmony.md
+@@ -0,0 +1,60 @@
++# Harmony
++
++How chords are built and named, and how the arp reads its patterns.
++
++## Chord names
++
++- Names come from the chord's intervals in root position, read before
++  inversion, sus or voicing move notes around. Before, the name came from
++  the first three notes after inversion, so an inverted C major showed as
++  an unknown chord.
++- 7th chords are named from the 7th's interval: maj7, 7, m7, m(maj7),
++  m7b5, dim7, +maj7, +7. In C major: Cmaj7 Dm7 Em7 Fmaj7 G7 Am7 Bm7b5.
++- 9th chords show an altered 9th: Em7(b9) and Bm7b5(b9) in C major.
++- Sus chords keep their 7th: G7sus4, Cmaj7sus2. Sus4 on the 4th degree
++  shows as sus(#4), and sus2 on the 3rd degree as sus(b2), because that is
++  what the scale gives there.
++- Inversions show the bass after a slash, as before: C/E (inv1).
++- When the stacked notes are not a standard chord (common in pentatonic
++  scales), the name lists the notes, such as A-D-G.
++
++## Scales with fewer than 7 notes
++
++Pentatonic and other short scales now work everywhere: chord building,
++inversions, smooth voicing, Free lanes in scale mode, and the arp. Before,
++the code assumed 7 notes per octave, so an inversion could land on the
++wrong note and degrees drifted out of the scale. White keys still give
++degrees 1-7; in a 5-note scale, degrees 6 and 7 wrap round to 1 and 2.
++
++## Transpose (was "spread")
++
++The **spread (semitones)** param is now labelled **transpose
++(semitones)**, because that is what it does: it moves the whole chord by
++semitones. The chord name now names the chord you hear (a C chord with
++transpose +2 shows D). The param id is unchanged, so saved PSETs still load.
++For spreading notes apart, use the open and wide voicings.
++
++## Added bass
++
++**Add bass** now adds the chord's root in the octave below the lowest
++note. Before, it doubled the lowest note an octave down, which for an
++inverted chord was the 3rd or 5th, not the root.
++
++## Arp patterns
++
++- **Pattern degrees from** (Arpeggio > Pattern Library) sets what degree 1
++  means in the genre patterns (1-3-5-7 and so on):
++  - *chord root* (default): degree 1 is the root of the held chord, so
++    1-3-5-7 on the D key plays D F A C.
++  - *key*: degree 1 is the key's tonic, as before. 1-3-5-7 always plays
++    C E G B in C major.
++- Pattern ratchets now play. The x2 and x3 patterns repeat each step 2 or
++  3 times, multiplied by **global ratchet x** (capped at 16 hits a step).
++  Before, the pattern's ratchet was ignored.
++
++## Tests
++
++```
++lua5.4 tests/chordlib_test.lua
++lua5.4 tests/sim/scenarios_test.lua
++```
+diff --git a/docs/note-lifecycle.md b/docs/note-lifecycle.md
+index 0a84049..f0e63b9 100644
+--- a/docs/note-lifecycle.md
++++ b/docs/note-lifecycle.md
+@@ -42,6 +42,7 @@ From the repository root, with Lua 5.3 or newer:
+ ```
+ lua tests/voice_lifecycle_test.lua
+ lua tests/sim/scenarios_test.lua
++lua tests/chordlib_test.lua
+ ```
+ 
+ `tests/sim` loads the real `chorder.lua` into a small stand-in for the
+diff --git a/lib/chordlib.lua b/lib/chordlib.lua
+index e4c0f10..eda128f 100644
+--- a/lib/chordlib.lua
++++ b/lib/chordlib.lua
+@@ -6,7 +6,8 @@
+ --   local chordlib = include "lib/chordlib"
+ --   local sc = chordlib.build_scale(root_midi, scale_name)
+ --   local nidx = chordlib.nearest_index_with_degree(sc, midi, degree)
+---   local nn, qual, name_root_midi = chordlib.build_chord{
++--   local n = chordlib.scale_size(sc)   -- notes per octave (7 for major)
++--   local nn, qual, name_root_midi, info = chordlib.build_chord{
+ --       scale=sc, base_midi=nn_base, degree=deg,
+ --       chord_type=1|2|3, inversion=0..3, spread=int, sus_mode=1|2|3,
+ --       voicing_mode=1..11, add_bass=bool,
+@@ -14,8 +15,9 @@
+ --   }
+ --   local sym = chordlib.symbol_for(nn, qual, name_root_midi, {
+ --       chord_type=..., sus_mode=..., inversion=..., voicing_mode=...,
+---       add_bass=..., spread=...
++--       add_bass=..., info=info
+ --   })
++--   (spread is a transpose in semitones; name_root_midi already includes it)
+ --   local qnote, qi = chordlib.quantize_to_scale(sc, note)
+ 
+ local musicutil = require "musicutil"
+@@ -31,15 +33,13 @@ local function clone_sorted(t)
+   table.sort(c); return c
+ end
+ 
+-local function triad_quality(notes)
+-  local v = clone_sorted(notes)
+-  if #v < 3 then return "unk" end
+-  local a = v[2]-v[1]
+-  local b = v[3]-v[2]
+-  if a==4 and b==3 then return "maj" end
+-  if a==3 and b==4 then return "min" end
+-  if a==3 and b==3 then return "dim" end
+-  if a==4 and b==4 then return "aug" end
++-- Quality from the root-position third and fifth above the root,
++-- read before any inversion, sus or voicing changes the notes.
++local function triad_quality(third, fifth)
++  if third == 4 and fifth == 7 then return "maj" end
++  if third == 3 and fifth == 7 then return "min" end
++  if third == 3 and fifth == 6 then return "dim" end
++  if third == 4 and fifth == 8 then return "aug" end
+   return "unk"
+ end
+ 
+@@ -106,7 +106,7 @@ local function assign_register_nearest(target, prev)
+   table.sort(v); return v
+ end
+ 
+-local function choose_smooth_inversion(base_idxs, sc, last_bass, want7)
++local function choose_smooth_inversion(base_idxs, sc, last_bass, want7, n_oct)
+   if not last_bass then return base_idxs end
+   local best_idxs, best = base_idxs, nil
+   local max_inv = math.max(0, (want7 and 3 or 2))
+@@ -115,7 +115,7 @@ local function choose_smooth_inversion(base_idxs, sc, last_bass, want7)
+     for _,ix in ipairs(base_idxs) do idxs[#idxs+1] = ix end
+     for _=1, math.min(inv, #idxs-1) do
+       local n = table.remove(idxs, 1)
+-      table.insert(idxs, n + 7)
++      table.insert(idxs, n + n_oct)
+     end
+     local n0 = sc[math.max(1, math.min(idxs[1], #sc))]
+     local d = math.abs(n0 - last_bass)
+@@ -129,10 +129,29 @@ function M.build_scale(root_midi, scale_name)
+   return musicutil.generate_scale_of_length(root_midi, scale_name, 128)
+ end
+ 
++-- Notes per octave in a generated scale (7 for major, 5 for pentatonic).
++function M.scale_size(sc)
++  if type(sc) ~= "table" or #sc == 0 then return 7 end
++  local n = 0
++  for i = 1, #sc do
++    if sc[i] < sc[1] + 12 then n = n + 1 else break end
++  end
++  return math.max(1, n)
++end
++
++-- Scale degree (1..n) of scale index i.
++function M.degree_of_index(sc, i)
++  return 1 + ((i - 1) % M.scale_size(sc))
++end
++
++-- White keys give degrees 1..7. In scales with fewer notes, degrees past n
++-- wrap round to the start of the scale.
+ function M.nearest_index_with_degree(sc, midi, target_deg)
++  local n = M.scale_size(sc)
++  target_deg = 1 + ((target_deg - 1) % n)
+   local best_i, best_d = 1, 999
+   for i=1,#sc do
+-    if 1 + ((i-1) % 7) == target_deg then
++    if 1 + ((i-1) % n) == target_deg then
+       local d = math.abs(sc[i] - midi)
+       if d < best_d then best_d, best_i = d, i end
+     end
+@@ -174,6 +193,21 @@ function M.build_chord(opts)
+   local last_bass   = opts.last_bass_note
+ 
+   local i_root = M.nearest_index_with_degree(sc, base_midi, deg)
++  local n_oct = M.scale_size(sc)
++  local function at(ix) return sc[math.max(1, math.min(ix, #sc))] end
++
++  -- Harmonic identity, read in root position before anything moves notes.
++  local root_note = at(i_root)
++  local info = {
++    third   = (at(i_root + 2) - root_note) % 12,
++    fifth   = (at(i_root + 4) - root_note) % 12,
++    seventh = (at(i_root + 6) - root_note) % 12,
++    ninth   = (at(i_root + 8) - root_note) % 12,
++    second  = (at(i_root + 1) - root_note) % 12,
++    fourth  = (at(i_root + 3) - root_note) % 12,
++    scale_size = n_oct,
++  }
++  local quality = triad_quality(info.third, info.fifth)
+ 
+   local idxs = { i_root, i_root+2, i_root+4 }
+   local want7 = (chord_type >= 2)
+@@ -197,7 +231,7 @@ function M.build_chord(opts)
+   if voicing ~= 11 then
+     for _ = 1, math.min(inv, #idxs-1) do
+       local n = table.remove(idxs, 1)
+-      table.insert(idxs, n + 7)
++      table.insert(idxs, n + n_oct)
+     end
+   end
+ 
+@@ -207,9 +241,7 @@ function M.build_chord(opts)
+     notes[#notes+1] = n + spread
+   end
+ 
+-  local triad3 = {notes[1], notes[2], notes[3]}
+-  local quality = triad_quality(triad3)
+-  local name_root_midi = sc[i_root]
++  local name_root_midi = root_note + spread
+ 
+   -- apply voicing mode
+   if     voicing == 1 then
+@@ -225,58 +257,108 @@ function M.build_chord(opts)
+     local count = want7 and 4 or 3
+     local i0 = idxs[1]
+     local vdx = diatonic_stack(sc, i0, steps, count)
+-    local out = {}; for _,ix in ipairs(vdx) do out[#out+1] = sc[math.max(1, math.min(ix, #sc))] end
++    local out = {}; for _,ix in ipairs(vdx) do out[#out+1] = sc[math.max(1, math.min(ix, #sc))] + spread end
+     notes = out
+   elseif voicing == 10 then
+     notes = assign_register_nearest(notes, prev_notes)
+   elseif voicing == 11 then
+-    local idxs2 = choose_smooth_inversion(idxs, sc, last_bass, want7)
+-    local out = {}; for _,ix in ipairs(idxs2) do out[#out+1] = sc[math.max(1, math.min(ix, #sc))] end
++    local idxs2 = choose_smooth_inversion(idxs, sc, last_bass, want7, n_oct)
++    local out = {}; for _,ix in ipairs(idxs2) do out[#out+1] = sc[math.max(1, math.min(ix, #sc))] + spread end
+     notes = out
+   end
+ 
+-  if add_bass then notes[#notes+1] = (notes[1] - 12) end
++  -- Added bass: the chord root, in the octave just below the lowest note.
++  if add_bass then
++    table.sort(notes)
++    local lowest = notes[1]
++    local bass = lowest - ((lowest - name_root_midi) % 12)
++    if bass == lowest then bass = bass - 12 end
++    notes[#notes+1] = bass
++  end
+   table.sort(notes)
+-  return notes, quality, name_root_midi
++  return notes, quality, name_root_midi, info
++end
++
++local TRIAD_SUFFIX = { maj = "", min = "m", dim = "dim", aug = "+" }
++
++-- Seventh-chord suffix from the triad quality and the 7th's interval.
++local SEVENTH_SUFFIX = {
++  maj = { [11] = "maj7",  [10] = "7" },
++  min = { [10] = "m7",    [11] = "m(maj7)" },
++  dim = { [10] = "m7b5",  [9]  = "dim7" },
++  aug = { [11] = "+maj7", [10] = "+7" },
++}
++
++-- Ninth versions of the seventh names, used when the 9th is natural.
++local NINTH_SUFFIX = {
++  ["maj7"] = "maj9", ["7"] = "9", ["m7"] = "m9", ["m(maj7)"] = "m(maj9)",
++  ["m7b5"] = "m9b5", ["dim7"] = "dim7(9)", ["+maj7"] = "+maj9", ["+7"] = "+9",
++}
++
++local function ninth_alteration(ninth)
++  if ninth == 1 then return "(b9)" end
++  if ninth == 3 then return "(#9)" end
++  return nil
+ end
+ 
+-local function base_chord_symbol(root_pc_val, qual, chord_type_sel, sus_sel)
+-  local root_txt = M.NOTE_NAMES_SHARP[(root_pc_val % 12) + 1]
+-  local sus_suffix = (sus_sel == 2 and "sus2") or (sus_sel == 3 and "sus4") or nil
+-  if sus_suffix then
+-    if     chord_type_sel == 1 then return root_txt .. sus_suffix
+-    elseif chord_type_sel == 2 then return root_txt .. "7"  .. sus_suffix
+-    elseif chord_type_sel == 3 then return root_txt .. "9"  .. sus_suffix end
+-    return root_txt .. sus_suffix
+-  else
+-    if     chord_type_sel == 3 then
+-      if qual == "maj" then return root_txt .. "maj9"
+-      elseif qual == "min" then return root_txt .. "m9"
+-      elseif qual == "dim" then return root_txt .. "m9b5"
+-      elseif qual == "aug" then return root_txt .. "+9" end
+-      return root_txt .. "9"
+-    elseif chord_type_sel == 2 then
+-      if qual == "maj" then return root_txt .. "maj7"
+-      elseif qual == "min" then return root_txt .. "m7"
+-      elseif qual == "dim" then return root_txt .. "m7b5"
+-      elseif qual == "aug" then return root_txt .. "+7" end
+-      return root_txt .. "7"
++-- Returns the chord suffix, or nil when the scale gives no named chord
++-- (for example the stacked notes of a pentatonic scale).
++local function chord_suffix(qual, info, chord_type, sus_sel)
++  info = info or {}
++  if sus_sel == 2 or sus_sel == 3 then
++    local sus
++    if sus_sel == 2 then
++      sus = (info.second == 1) and "sus(b2)" or "sus2"
+     else
+-      if qual == "maj" then return root_txt
+-      elseif qual == "min" then return root_txt .. "m"
+-      elseif qual == "dim" then return root_txt .. "dim"
+-      elseif qual == "aug" then return root_txt .. "+" end
+-      return root_txt
++      sus = (info.fourth == 6) and "sus(#4)" or "sus4"
++    end
++    if chord_type == 1 then return sus end
++    local sev = (info.seventh == 11) and "maj7" or "7"
++    if chord_type == 3 then
++      local alt = ninth_alteration(info.ninth)
++      if alt then return sev .. sus .. alt end
++      sev = (sev == "maj7") and "maj9" or "9"
+     end
++    return sev .. sus
+   end
++
++  local triad = TRIAD_SUFFIX[qual]
++  if not triad then return nil end
++  if chord_type == 1 then return triad end
++  local sev = SEVENTH_SUFFIX[qual][info.seventh]
++  if not sev then return nil end
++  if chord_type == 2 then return sev end
++  local alt = ninth_alteration(info.ninth)
++  if alt then return sev .. alt end
++  if info.ninth == 2 then return NINTH_SUFFIX[sev] end
++  return nil
+ end
+ 
+--- opts: chord_type, sus_mode, inversion, voicing_mode, add_bass, spread
++local function note_list(notes)
++  local seen, out = {}, {}
++  local v = clone_sorted(notes)
++  for _, n in ipairs(v) do
++    local pc = n % 12
++    if not seen[pc] then
++      seen[pc] = true
++      out[#out + 1] = M.NOTE_NAMES_SHARP[pc + 1]
++    end
++  end
++  return table.concat(out, "-")
++end
++
++-- opts: chord_type, sus_mode, inversion, voicing_mode, add_bass,
++--       info (the fourth value returned by build_chord)
+ function M.symbol_for(notes, qual, name_root_midi, opts)
+   opts = opts or {}
+   if type(notes) ~= "table" or #notes == 0 then return "" end
+   local root_pc_val = name_root_midi % 12
+-  local symbol = base_chord_symbol(root_pc_val, qual, opts.chord_type or 1, opts.sus_mode or 1)
++  local suffix = chord_suffix(qual, opts.info, opts.chord_type or 1, opts.sus_mode or 1)
++  if not suffix then
++    -- No standard name: list the notes instead of guessing.
++    return note_list(notes)
++  end
++  local symbol = M.NOTE_NAMES_SHARP[root_pc_val + 1] .. suffix
+ 
+   -- slash bass if different
+   local bass = notes[1]; for i=2,#notes do if notes[i] < bass then bass = notes[i] end end
+@@ -298,11 +380,6 @@ function M.symbol_for(notes, qual, name_root_midi, opts)
+   elseif vmode == 11 then table.insert(tags, "smooth") end
+ 
+   if opts.add_bass and bass_pc == root_pc_val then table.insert(tags, "bass") end
+-  local spread = opts.spread or 0
+-  if spread ~= 0 then
+-    local s = (spread > 0) and ("+"..spread) or tostring(spread)
+-    table.insert(tags, "spread"..s)
+-  end
+   if #tags > 0 then symbol = symbol .. " (" .. table.concat(tags, ", ") .. ")" end
+   return symbol
+ end
+diff --git a/tests/chordlib_test.lua b/tests/chordlib_test.lua
+new file mode 100644
+index 0000000..97dfd55
+--- /dev/null
++++ b/tests/chordlib_test.lua
+@@ -0,0 +1,129 @@
++-- Chord building and naming tests. Run from the repository root:
++--   lua5.4 tests/chordlib_test.lua
++
++if _VERSION < "Lua 5.3" then
++  print(_VERSION.." found, but chorder needs Lua 5.3+ (the Norns version).")
++  print("Run with lua5.3 or lua5.4, e.g.: lua5.4 tests/chordlib_test.lua")
++  os.exit(2)
++end
++
++-- Scale tables as musicutil defines them.
++local SCALES = {
++  ["Major"] = {0, 2, 4, 5, 7, 9, 11},
++  ["Natural Minor"] = {0, 2, 3, 5, 7, 8, 10},
++  ["Harmonic Minor"] = {0, 2, 3, 5, 7, 8, 11},
++  ["Major Pentatonic"] = {0, 2, 4, 7, 9},
++  ["Minor Pentatonic"] = {0, 3, 5, 7, 10},
++}
++package.loaded["musicutil"] = {
++  generate_scale_of_length = function(root, name, len)
++    local iv, out, i = assert(SCALES[name], name), {}, 0
++    while #out < len do out[#out + 1] = root + (i // #iv) * 12 + iv[(i % #iv) + 1]; i = i + 1 end
++    return out
++  end,
++}
++local C = dofile("lib/chordlib.lua")
++
++local failures, passed = 0, 0
++local function check(name, got, want)
++  if got == want then passed = passed + 1
++  else failures = failures + 1; print("FAIL  "..name..": expected ["..tostring(want).."], got ["..tostring(got).."]") end
++end
++
++-- Builds a chord and its name. Scale root is C (or A for minor scales).
++local function chord(scale, root, deg, o)
++  o = o or {}
++  local sc = C.build_scale(root, scale)
++  local notes, qual, nr, info = C.build_chord{
++    scale = sc, base_midi = 60, degree = deg,
++    chord_type = o.ct or 1, inversion = o.inv or 0, spread = o.spread or 0,
++    sus_mode = o.sus or 1, voicing_mode = o.v or 1, add_bass = o.bass,
++    last_voiced_notes = o.prev, last_bass_note = o.last_bass,
++  }
++  local sym = C.symbol_for(notes, qual, nr, {
++    chord_type = o.ct or 1, sus_mode = o.sus or 1, inversion = o.inv or 0,
++    voicing_mode = o.v or 1, add_bass = o.bass, info = info,
++  })
++  return notes, sym
++end
++local function name(scale, root, deg, o) return select(2, chord(scale, root, deg, o)) end
++local function list(t) local c = {}; for i, v in ipairs(t) do c[i] = tostring(v) end; return table.concat(c, " ") end
++
++-- Diatonic names in C major, for every degree and chord size.
++local want = {
++  { "C", "Dm", "Em", "F", "G", "Am", "Bdim" },
++  { "Cmaj7", "Dm7", "Em7", "Fmaj7", "G7", "Am7", "Bm7b5" },
++  { "Cmaj9", "Dm9", "Em7(b9)", "Fmaj9", "G9", "Am9", "Bm7b5(b9)" },
++}
++for ct = 1, 3 do
++  for deg = 1, 7 do
++    check("C major degree "..deg.." type "..ct, name("Major", 48, deg, {ct = ct}), want[ct][deg])
++  end
++end
++
++-- Inversions keep the chord's name; the bass shows after a slash.
++check("first inversion", name("Major", 48, 1, {inv = 1}), "C/E (inv1)")
++check("second inversion 7th", name("Major", 48, 5, {ct = 2, inv = 2}), "G7/D (inv2)")
++check("third inversion 7th", name("Major", 48, 2, {ct = 2, inv = 3}), "Dm7/C (inv3)")
++check("drop 2 keeps the name", name("Major", 48, 6, {ct = 2, v = 2}):match("^Am7"), "Am7")
++check("smooth voicing keeps the name", name("Major", 48, 4, {ct = 2, v = 11, last_bass = 52}):match("^Fmaj7"), "Fmaj7")
++
++-- Harmonic minor (A): chords the old triad-shape check named wrongly.
++check("harmonic minor i7", name("Harmonic Minor", 45, 1, {ct = 2}), "Am(maj7)")
++check("harmonic minor III", name("Harmonic Minor", 45, 3), "C+")
++check("harmonic minor III7", name("Harmonic Minor", 45, 3, {ct = 2}), "C+maj7")
++check("harmonic minor V7", name("Harmonic Minor", 45, 5, {ct = 2}), "E7")
++check("harmonic minor vii7", name("Harmonic Minor", 45, 7, {ct = 2}), "G#dim7")
++check("natural minor V7", name("Natural Minor", 45, 5, {ct = 2}), "Em7")
++
++-- Sus chords name the 7th and flag altered 2nds and 4ths.
++check("sus4", name("Major", 48, 5, {sus = 3}), "Gsus4")
++check("sus2", name("Major", 48, 1, {sus = 2}), "Csus2")
++check("7sus4", name("Major", 48, 5, {ct = 2, sus = 3}), "G7sus4")
++check("maj7sus2", name("Major", 48, 1, {ct = 2, sus = 2}), "Cmaj7sus2")
++check("9sus4", name("Major", 48, 5, {ct = 3, sus = 3}), "G9sus4")
++check("sus on the 4th degree is a sharp 4", name("Major", 48, 4, {sus = 3}), "Fsus(#4)")
++check("sus2 on the 3rd degree is a flat 2", name("Major", 48, 3, {sus = 2}), "Esus(b2)")
++
++-- Transpose moves the notes and the name together.
++local notes, sym = chord("Major", 48, 1, {spread = 2})
++check("transpose notes", list(notes), "62 66 69")
++check("transpose name", sym, "D")
++notes = chord("Major", 48, 1, {spread = 2, v = 8})
++check("transpose applies to quartal voicing", notes[1] % 12, 2)
++notes = chord("Major", 48, 1, {spread = 2, v = 11, last_bass = 60})
++check("transpose applies to smooth voicing", notes[1] % 12 == 2 or notes[1] % 12 == 6 or notes[1] % 12 == 9, true)
++
++-- Added bass is the root, below the lowest note, even when inverted.
++notes, sym = chord("Major", 48, 1, {inv = 1, bass = true})
++check("bass under inversion is the root", list(notes), "60 64 67 72")
++check("bass name", sym, "C (inv1, bass)")
++notes = chord("Major", 48, 5, {bass = true})
++check("bass in root position", list(notes), "43 55 59 62")
++
++-- Pentatonic scales: five notes per octave, no crash, octaves stay in key.
++local penta = C.build_scale(45, "Minor Pentatonic")
++check("pentatonic scale size", C.scale_size(penta), 5)
++check("major scale size", C.scale_size(C.build_scale(48, "Major")), 7)
++check("degree of index wraps at 5", C.degree_of_index(penta, 6), 1)
++for deg = 1, 7 do
++  local ok, n2 = pcall(chord, "Minor Pentatonic", 45, deg, {ct = 3, inv = 2})
++  check("pentatonic degree "..deg.." builds", ok, true)
++  if ok then
++    local in_scale = true
++    for _, n in ipairs(n2) do
++      local pc = (n - 45) % 12
++      if not (pc == 0 or pc == 3 or pc == 5 or pc == 7 or pc == 10) then in_scale = false end
++    end
++    check("pentatonic degree "..deg.." stays in the scale", in_scale, true)
++  end
++end
++notes, sym = chord("Minor Pentatonic", 45, 1)
++check("pentatonic stack is named by its notes", sym, "A-D-G")
++notes = chord("Minor Pentatonic", 45, 1, {inv = 1})
++check("pentatonic inversion moves the root up an octave", list(notes), "62 67 69")
++notes = chord("Major Pentatonic", 48, 1)
++check("major pentatonic stack", list(notes), "60 64 69")
++
++print(passed.." passed, "..failures.." failed")
++if failures > 0 then os.exit(1) end
+diff --git a/tests/sim/scenarios_test.lua b/tests/sim/scenarios_test.lua
+index 150dfd7..839284b 100644
+--- a/tests/sim/scenarios_test.lua
++++ b/tests/sim/scenarios_test.lua
+@@ -170,5 +170,58 @@ scenario("arp can start immediately on the key press", function()
+   expect_times(ON_AT(from), {0.1, 0.25, 0.375, 0.5}, "immediate arp")
+ end)
+ 
++
++-- ---- harmony (arp patterns over the held chord)
++
++-- Selects an arp pattern by genre and name, with MIDI out on channel 5.
++local function arp_pattern(genre, name)
++  params:set("arp_out_mode", 3); params:set("arp_midi_out_ch", 5)
++  local function idx(id, want)
++    for i, o in ipairs(params:lookup_param(id).options) do if o == want then return i end end
++    error("no option "..want.." in "..id)
++  end
++  params:set("arp_pat_genre", idx("arp_pat_genre", genre))
++  params:set("arp_pat_name", idx("arp_pat_name", name))
++  params:set("arp_enable", 2)
++end
++-- Note names of channel-5 note-ons since index `from`, in order.
++local NAMES = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"}
++local function arp_notes(from)
++  local out = {}
++  for i = from, #ON_TIMES do
++    local ch, n = ON_TIMES[i].key:match("^%d+:(%d+):(%d+)$")
++    if ch == "5" then out[#out + 1] = NAMES[(tonumber(n) % 12) + 1] end
++  end
++  return table.concat(out, " ")
++end
++
++scenario("arp pattern degrees follow the held chord", function()
++  arp_pattern("Jazz", "jazz · 1-3-5-7")
++  ADVANCE(0.01); NOTE(62, 100); local from = #ON_TIMES + 1  -- D key = Dm
++  ADVANCE(0.5)
++  local got = arp_notes(from)
++  assert(got == "D F A C", "expected Dm7 tones, got ["..got.."]")
++end)
++
++scenario("arp pattern degrees can stay on the key", function()
++  arp_pattern("Jazz", "jazz · 1-3-5-7"); params:set("arp_degrees", 2)
++  ADVANCE(0.01); NOTE(62, 100); local from = #ON_TIMES + 1
++  ADVANCE(0.5)
++  local got = arp_notes(from)
++  assert(got == "C E G B", "expected key degrees, got ["..got.."]")
++end)
++
++scenario("pattern ratchets multiply the global ratchet", function()
++  arp_pattern("Jazz", "jazz · 1-3-5-7 · x2")
++  ADVANCE(0.01); NOTE(60, 100); local from = #ON_TIMES + 1
++  ADVANCE(0.6)  -- four steps (0.125 .. 0.5 s), each hit twice
++  local n1 = select(2, arp_notes(from):gsub("%S+", ""))
++  assert(n1 == 8, "x2 pattern: expected 8 hits in 4 steps, got "..n1)
++  params:set("arp_step_ratchet", 2); from = #ON_TIMES + 1
++  ADVANCE(0.5)  -- the next four steps, each hit four times
++  local n2 = select(2, arp_notes(from):gsub("%S+", ""))
++  assert(n2 == 16, "x2 pattern with global x2: expected 16 hits, got "..n2)
++end)
++
+ real_print(string.format("%d passed, %d failed", passed, failures))
+ if failures > 0 then os.exit(1) end

@@ -641,17 +641,27 @@ local Arp = (function()
     return util.clamp(base + o*12 + tr, 0, 127)
   end
 
+  -- Pattern degree -> note. Degree 1 is the held chord's root
+  -- ("chord root") or the key's tonic ("key"). Higher degrees walk up the
+  -- scale from there, and the octave closest to the register target wins.
   local function degree_to_midi(deg, oct_off)
     local sc = scale128()
     if not sc or #sc==0 then return nil end
     local tr_oct = (params:get("arp_transpose_oct") or 0) * 12
     local target = (S.last_bass_note or S.root_midi) + 12*(oct_off or 0) + 12 + tr_oct
+    local n_oct = chordlib.scale_size(sc)
+    local from_chord = pget("arp_degrees", 1) == 1 and S.last_chord_root ~= nil
+    local root_pc = from_chord and (S.last_chord_root % 12) or (sc[1] % 12)
+    local shift = from_chord and (S.last_chord_shift or 0) or 0
     local best, bestdiff = nil, 1e9
-    for i,n in ipairs(sc) do
-      local d = 1 + ((i-1) % 7)
-      if d == deg then
-        local diff = math.abs(n - target)
-        if diff < bestdiff then best, bestdiff = n, diff end
+    for i = 1, #sc do
+      if sc[i] % 12 == root_pc then
+        local j = i + (deg - 1)
+        if j >= 1 and j <= #sc then
+          local n = sc[j] + shift
+          local diff = math.abs(n - target)
+          if diff < bestdiff then best, bestdiff = n, diff end
+        end
       end
     end
     return best and util.clamp(best, 0, 127) or nil
@@ -689,6 +699,7 @@ local Arp = (function()
     local gprob = (params:get("arp_step_prob") or 100) / 100
 
     local n = nil
+    local step_r = 1
     if A.cur_pat.basics then
       if (params:get("arp_retrack")==2) then
         local ord = select(1, Strum.make(math.max(#A.notes_buf,1), (params:get("arp_order") or 1), A.ord_state)) or {}
@@ -706,6 +717,7 @@ local Arp = (function()
         local is_rest = st.rest or (math.random() > prob)
         if not is_rest and st.d then
           n = degree_to_midi(util.clamp(st.d,1,7), st.oct or 0)
+          step_r = math.max(1, math.floor(st.r or 1))
         end
       end
     end
@@ -724,7 +736,8 @@ local Arp = (function()
       local vel2 = util.clamp(vel_base + math.random(-hvel, hvel), 1, 127)
 
       local rglob = params:get("arp_step_ratchet") or 1
-      local rat_total = math.max(1, math.floor(rglob))
+      -- Pattern ratchet (x2, x3 variants) times the global ratchet, capped at 16.
+      local rat_total = math.min(16, math.max(1, math.floor(rglob)) * step_r)
       local rat_prob = (params:get("arp_ratchet_prob") or 100) / 100
       local sub_wait = wait / rat_total
       local sub_dur  = sub_wait * frac
@@ -1010,6 +1023,7 @@ local function panic_all_outputs()
   hard_all_off()
   S.chord_hold_tokens, S.chord_active = {}, {}
   S.last_voiced_notes, S.last_bass_note, S.last_chord_name = nil, nil, nil
+  S.last_chord_root, S.last_chord_shift = nil, 0
   for _,L in ipairs({S.freeA, S.freeB}) do
     L.hold_tokens, L.active_map, L.chord_active = {}, {}, {}
     L.last_name = nil
@@ -1029,16 +1043,16 @@ end
 local function build_chord_and_symbol(root_note, deg)
   local sc = scale128()
   local eff_ct, eff_sus, eff_bass = mod_effective_build()
-  local spread = S.spread
-  local notes, qual, name_root_midi = chordlib.build_chord{
+  local transpose = S.spread
+  local notes, qual, name_root_midi, info = chordlib.build_chord{
     scale = sc, base_midi = root_note, degree = deg,
-    chord_type = eff_ct, inversion = S.inversion, spread = spread,
+    chord_type = eff_ct, inversion = S.inversion, spread = transpose,
     sus_mode = eff_sus, voicing_mode = S.voicing, add_bass = eff_bass,
     last_voiced_notes = S.last_voiced_notes, last_bass_note = S.last_bass_note
   }
   local symbol = chordlib.symbol_for(notes, qual, name_root_midi, {
     chord_type = eff_ct, sus_mode = eff_sus, inversion = S.inversion,
-    voicing_mode = S.voicing, add_bass = eff_bass, spread = spread
+    voicing_mode = S.voicing, add_bass = eff_bass, info = info
   })
   return notes, symbol, qual, name_root_midi
 end
@@ -1124,13 +1138,19 @@ end
 local function handle_note_on(canon, root_note, vel, deg, id)
   handle_note_off(id)
   local _, _, _, eff_mono = mod_effective_build()
-  local chord, symbol
+  local chord, symbol, name_root
   if eff_mono then
     chord, symbol = {root_note}, midi_to_name_oct(root_note)
   else
-    chord, symbol = build_chord_and_symbol(root_note, deg)
+    chord, symbol, _, name_root = build_chord_and_symbol(root_note, deg)
   end
   if not chord or #chord == 0 then return end
+  -- The arp counts pattern degrees from this root (scale note + transpose).
+  if name_root then
+    S.last_chord_root, S.last_chord_shift = name_root - S.spread, S.spread
+  else
+    S.last_chord_root, S.last_chord_shift = nil, 0
+  end
   S.last_voiced_notes = {table.unpack(chord)}
   S.last_bass_note = chord[1]
   S.chord_active[id] = {table.unpack(chord)}
@@ -1175,7 +1195,7 @@ local function free_handle_note_on(L, in_note, in_vel)
     base = sc[util.clamp(i_deg, 1, #sc)]
   else
     local qn, qi = chordlib.quantize_to_scale(sc, in_note)
-    deg = 1 + ((qi - 1) % 7)
+    deg = chordlib.degree_of_index(sc, qi)
     base = qn
   end
   base = util.clamp(base + 12 * (L.transpose_oct or 0), 0, 127)
@@ -1189,7 +1209,7 @@ local function free_handle_note_on(L, in_note, in_vel)
 
   local save_voicing, save_add = S.voicing, S.add_bass
   S.voicing, S.add_bass = L.voicing, (L.add_bass == 2)
-  local notes, qual, name_root_midi = chordlib.build_chord{
+  local notes, qual, name_root_midi, info = chordlib.build_chord{
     scale=sc, base_midi=base, degree=deg,
     chord_type=L.chord_type, inversion=L.inversion, spread=L.spread,
     sus_mode=L.sus_mode, voicing_mode=L.voicing, add_bass=(L.add_bass == 2),
@@ -1240,7 +1260,7 @@ local function free_handle_note_on(L, in_note, in_vel)
 
   local symbol = chordlib.symbol_for(notes, qual, name_root_midi, {
     chord_type=L.chord_type, sus_mode=L.sus_mode, inversion=L.inversion,
-    voicing_mode=L.voicing, add_bass=(L.add_bass == 2), spread=L.spread
+    voicing_mode=L.voicing, add_bass=(L.add_bass == 2), info=info
   })
   L.last_name = symbol
   L.last_time = util.time()
@@ -1897,7 +1917,7 @@ local function add_setup_section()
       params:set_action("chorder_inversion", function(v) S.inversion = util.clamp(v,0,3); redraw() end)
     end,
     function()
-      params:add_number("chorder_spread", "spread (semitones)", -24, 24, S.spread)
+      params:add_number("chorder_spread", "transpose (semitones)", -24, 24, S.spread)
       params:set_action("chorder_spread", function(v) S.spread = util.round(v); redraw() end)
     end,
 
@@ -2078,7 +2098,7 @@ local function add_free_lane_section(L, defaults)
     function() params:add_option(L.id_prefix.."_chord_type", "chord type", {"triad","7th","9th"}, L.chord_type); params:set_action(L.id_prefix.."_chord_type", function(i) L.chord_type = i end) end,
     function() params:add_option(L.id_prefix.."_sus_mode", "third handling", {"normal","sus2","sus4"}, L.sus_mode); params:set_action(L.id_prefix.."_sus_mode", function(i) L.sus_mode = i end) end,
     function() params:add_number(L.id_prefix.."_inversion", "inversion (0-3)", 0, 3, L.inversion); params:set_action(L.id_prefix.."_inversion", function(v) L.inversion = util.clamp(v,0,3) end) end,
-    function() params:add_number(L.id_prefix.."_spread", "spread (semitones)", -24, 24, L.spread); params:set_action(L.id_prefix.."_spread", function(v) L.spread = util.round(v) end) end,
+    function() params:add_number(L.id_prefix.."_spread", "transpose (semitones)", -24, 24, L.spread); params:set_action(L.id_prefix.."_spread", function(v) L.spread = util.round(v) end) end,
     function()
       params:add_option(L.id_prefix.."_voicing", "voicing",
         {"none","drop-2","drop-3","drop-2&4","drop-1","open","wide","quartal","quintal","nearest","smooth"}, L.voicing)
@@ -2230,6 +2250,7 @@ local function add_arp_section()
       params:add_option("arp_pat_random_on_chord", "new random each chord", {"off","on"}, 1)
       params:set_action("arp_pat_random_on_chord", function(i) Arp.set_rand(i) end)
     end,
+    function() params:add_option("arp_degrees", "pattern degrees from", {"chord root","key"}, 1) end,
 
     div("ARP · Pitch/Range (Basics only)"),
     function() params:add_number("arp_transpose_oct", "transpose (oct)", -4, 4, 0) end,
