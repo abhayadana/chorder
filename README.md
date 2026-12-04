@@ -1,6 +1,9 @@
 # Chorder
 A four-voice chord-based instrument for Monome Norns.
 
+See [Note lifecycle and panic](docs/note-lifecycle.md) for how notes are released,
+what panic does, and how to run the tests.
+
 - Lanes / voices
    - Three performance lanes: **Chord** (main), **Free Play A**, and **Free Play B**
    - MIDI in currently supports only one input device but each lane can be targeted by a different channel

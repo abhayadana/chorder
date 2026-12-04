@@ -13,6 +13,7 @@ local chordlib  = include "lib/chordlib"
 local Strum     = include "lib/strum"
 local Feel      = include "lib/feel"
 local PatternLib= include "lib/patternlib" -- split-out pattern library
+local Voice = include "lib/voice_lifecycle"
 
 -- ===== config =====
 local BASE = _path.audio .. "mx.samples"
@@ -54,6 +55,7 @@ local S = {
 
   -- queue & tokens
   evq = {},
+  queue_clock = nil,
   trigger_seq = 0,
   chord_hold_tokens = {},
 
@@ -246,6 +248,11 @@ local function param_is_on(opt_id)
   local v = params:get(opt_id) or 1
   return v == 2
 end
+local function pget(id, default)
+  if not params:lookup_param(id) then return default end
+  return params:get(id)
+end
+
 math.randomseed(os.time())
 
 local function recompute_root_midi() S.root_midi = (S.root_oct + 1) * 12 + S.root_pc end
@@ -422,12 +429,24 @@ local MX = (function()
   }
 end)()
 
+-- Every attack owns its original route. Gates release that exact attack.
+local function emit_midi(lane, owner, dev, port, ch, note, vel, dur)
+  if not dev then return end
+  local n = util.clamp(note, 0, 127)
+  local route = string.format("midi:%s:%d:%d", tostring(port), ch, n)
+  Voice.on(lane, owner, route,
+    function() dev:note_on(n, util.clamp(vel,1,127), ch) end,
+    function() dev:note_off(n, 0, ch) end, dur)
+end
+
+local function emit_mx(lane, owner, canon, note, attack, dur)
+  if canon == "" then return end
+  Voice.on(lane, owner, "mx:"..canon..":"..note, attack,
+    function() MX.off(canon, note) end, dur)
+end
+
 -- ===== MIDI module (Awake-style) =====
 local MIDI = (function()
-  local function active_clear() S.midi.active_notes = {} end
-  local function active_on(n) S.midi.active_notes[n] = true end
-  local function active_off(n) S.midi.active_notes[n] = nil end
-
   local function build_midi_device_list_awake()
     S.midi.devices, S.midi.ports_map = {}, {}
     for i = 1, #midi.vports do
@@ -456,24 +475,10 @@ local MIDI = (function()
   local function setup_out(param_index)
     local real_port = S.midi.ports_map[param_index] or DEFAULT_MIDI_OUT_PORT
     if S.midi.out then S.midi.out.event = nil; S.midi.out = nil end
+    S.midi.out_port = real_port
     S.midi.out = midi.connect(real_port)
     if S.midi.out then print("MIDI OUT: connected to "..(midi.vports[real_port].name or ("port "..real_port)))
     else print("MIDI OUT: connect failed for port "..real_port) end
-  end
-
-  local function note_on(note, vel127)
-    if not S.midi.out then return end
-    local vel = util.clamp(vel127, 1, 127)
-    local n   = util.clamp(note,   0, 127)
-    local ok, err = pcall(function() S.midi.out:note_on(n, vel, S.midi.channel) end)
-    if not ok then print("MIDI OUT note_on error: "..tostring(err)) end
-    active_on(n)
-  end
-
-  local function all_off()
-    if not S.midi.out then active_clear(); return end
-    for n,_ in pairs(S.midi.active_notes) do pcall(function() S.midi.out:note_off(n, 0, S.midi.channel) end) end
-    active_clear()
   end
 
   local function compute_gate_seconds()
@@ -484,26 +489,11 @@ local MIDI = (function()
     return (60 / bpm) * (S.tick_div or 1/4) * frac
   end
 
-  local function schedule_gate_for_note(note)
-    local secs = compute_gate_seconds()
-    if not secs or secs <= 0 then return end
-    local n = util.clamp(note, 0, 127)
-    clock.run(function()
-      clock.sleep(secs)
-      if S.midi.active_notes[n] then
-        pcall(function() if S.midi.out then S.midi.out:note_off(n, 0, S.midi.channel) end end)
-        active_off(n)
-      end
-    end)
-  end
-
   return {
     build_out = build_midi_device_list_awake,
     build_in  = build_midi_in_list,
     setup_out = setup_out,
-    on        = note_on,
-    off_all   = all_off,
-    gate_for  = schedule_gate_for_note,
+    gate_seconds = compute_gate_seconds,
   }
 end)()
 
@@ -519,7 +509,7 @@ local Arp = (function()
     ord_state = { alt_flip=false, last_first=nil, last_last=nil },
     step_i = 1,
     notes_buf = {},
-    emitted = {},
+    epoch = 0, held = {}, latched = false,
     coro = nil,
     mout = nil,
 
@@ -543,29 +533,36 @@ local Arp = (function()
   local function setup_midi_out(param_index_in_s_midi_devices)
     local real_port = S.midi.ports_map[param_index_in_s_midi_devices] or DEFAULT_MIDI_OUT_PORT
     if A.mout then A.mout.event = nil; A.mout = nil end
+    A.out_port = real_port
     A.mout = midi.connect(real_port)
     if A.mout then print("ARP MIDI OUT: "..(midi.vports[real_port].name or ("port "..real_port))) end
     -- keep chord/free + input alive after ARP port changes
     if rebind_midi_in_if_needed then rebind_midi_in_if_needed() end
   end
 
-  local function fanout_on(note, vel)
+  local function fanout_on(note, vel, dur)
     local canon = S.canonical_names[params:get("arp_mx_voice") or 1] or ""
-    if want_midi() and A.mout then
-      local ch = params:get("arp_midi_out_ch") or 1
-      pcall(function() A.mout:note_on(util.clamp(note,0,127), util.clamp(vel,1,127), ch) end)
+    if want_midi() then
+      emit_midi("arp", "arp", A.mout, A.out_port,
+        params:get("arp_midi_out_ch") or 1, note, vel, dur)
     end
-    if want_mx() then MX.on_arp(canon, note, util.clamp(vel,1,127)) end
-  end
-  local function fanout_off(note)
-    local canon = S.canonical_names[params:get("arp_mx_voice") or 1] or ""
-    if want_midi() and A.mout then
-      local ch = params:get("arp_midi_out_ch") or 1
-      pcall(function() A.mout:note_off(util.clamp(note,0,127), 0, ch) end)
+    if want_mx() then
+      emit_mx("arp", "arp", canon, note,
+        function() MX.on_arp(canon, note, vel) end, dur)
     end
-    if want_mx() then MX.off(canon, note) end
   end
-  local function all_off() for n,_ in pairs(A.emitted) do fanout_off(n) end; A.emitted = {} end
+
+  local function silence()
+    A.epoch = A.epoch + 1
+    Voice.release("arp")
+  end
+
+  local function reset()
+    silence()
+    A.held, A.notes_buf = {}, {}
+    A.has_chord, A.latched = false, false
+    A.step_i = 1
+  end
 
   local function scale_between(a,b, sc)
     local lo, hi = math.min(a,b), math.max(a,b)
@@ -680,16 +677,9 @@ local Arp = (function()
     return Feel.step_seconds(div, clock.get_tempo(), params:get("arp_swing_mode") or 1, params:get("arp_swing_pct") or 0, A.step_i)
   end
 
-  local function play_note_with_gate(n, vel, dur)
-    fanout_on(n, vel)
-    A.emitted[n]=true
-    if (params:get("arp_gate") or 1) > 1 then
-      clock.run(function() clock.sleep(dur); if A.emitted[n] then fanout_off(n); A.emitted[n]=nil end end)
-    end
-  end
-
   local function step_once_pattern()
-    all_off()
+    silence()
+    local epoch = A.epoch
     if not A.running or not A.cur_pat then return end
 
     local wait = step_seconds()
@@ -739,8 +729,9 @@ local Arp = (function()
       clock.run(function()
         if pre > 0 then clock.sleep(pre) end
         for j=1, rat_total do
+          if not A.running or A.epoch ~= epoch then return end
           if j == 1 or math.random() <= rat_prob then
-            play_note_with_gate(n, vel2, sub_dur)
+            fanout_on(n, vel2, gm > 1 and sub_dur or nil)
           end
           if j < rat_total then clock.sleep(sub_wait) end
         end
@@ -757,7 +748,8 @@ local Arp = (function()
     while A.running do
       local wait = step_seconds()
       local freerun = (params:get("arp_free_run") or 1) == 2
-      if freerun or A.has_chord then
+      local latch = pget("arp_trigger_mode", 1) == 2 and A.latched
+      if S.last_voiced_notes and (freerun or A.has_chord or latch) then
         if not A.cur_pat then select_pattern() end
         if A.cur_pat and A.cur_pat.basics then
           if #A.notes_buf == 0 then make_material() end
@@ -769,24 +761,38 @@ local Arp = (function()
   end
 
   local function start()
+    silence()
     A.running = true
     if A.coro then clock.cancel(A.coro) end
     A.coro = clock.run(run)
   end
   local function stop()
-    if not A.running and not A.coro then return end
     A.running = false
     if A.coro then clock.cancel(A.coro); A.coro=nil end
-    all_off()
+    silence()
   end
 
-  local function chord_key(down)
+  local function chord_key(down, id)
     if down then
-      A.has_chord = true
+      silence()
+      A.held[id] = true
+      A.has_chord, A.latched = true, true
       select_pattern()
       A.step_i = 1
     else
-      A.has_chord = false
+      A.held[id] = nil
+      A.has_chord = next(A.held) ~= nil
+      if not A.has_chord and pget("arp_trigger_mode", 1) ~= 2 then
+        A.latched = false
+        if pget("arp_free_run", 1) ~= 2 then silence() end
+      end
+    end
+  end
+
+  local function trigger_changed()
+    if not A.has_chord and pget("arp_trigger_mode",1) ~= 2 then
+      A.latched = false
+      if pget("arp_free_run",1) ~= 2 then silence() end
     end
   end
 
@@ -811,6 +817,8 @@ local Arp = (function()
 
   return {
     start=start, stop=stop, refresh=make_material, chord_key=chord_key,
+    reset=reset, silence=silence, trigger_changed=trigger_changed,
+    out=function() return A.mout, A.out_port end,
     setup_midi_out=setup_midi_out, hotplug_refresh=hotplug_refresh,
     set_genre=set_genre_idx, set_pat=set_pat_idx, set_rand=set_rand
   }
@@ -822,13 +830,15 @@ local function want_mx()   local mval = params:get(S.out_mode_param) or 1; retur
 local function want_midi() local mval = params:get(S.out_mode_param) or 1; return (mval==2) or (mval==3) end
 local function mx_scaled_vel(v) local scaled = math.floor((v or 100) * (S.mx_vol_pct / 100)); return util.clamp(scaled, 1, 127) end
 
-local function fanout_note_on(canon, note, vel)
-  if want_mx()   then MX.on_chord(canon, note, mx_scaled_vel(vel)) end
-  if want_midi() then MIDI.on(note, vel); MIDI.gate_for(note) end
-end
-local function fanout_note_off(canon, note)
-  if want_mx()   then MX.off(canon, note) end
-  if want_midi() then pcall(function() if S.midi.out then S.midi.out:note_off(note, 0, S.midi.channel) end end) end
+local function fanout_note_on(canon, note, vel, owner)
+  if want_mx() then
+    emit_mx("chord", owner, canon, note,
+      function() MX.on_chord(canon, note, mx_scaled_vel(vel)) end)
+  end
+  if want_midi() then
+    emit_midi("chord", owner, S.midi.out, S.midi.out_port, S.midi.channel,
+      note, vel, MIDI.gate_seconds())
+  end
 end
 
 -- ===== Free (lane-generic) =====
@@ -845,6 +855,7 @@ local Free = (function()
   local function setup_lane_midi_out(L, param_index)
     local real_port = S.midi.ports_map[param_index] or DEFAULT_MIDI_OUT_PORT
     if L.mout then L.mout.event = nil; L.mout = nil end
+    L.out_port = real_port
     L.mout = midi.connect(real_port)
     if L.mout then
       print(L.label.." MIDI OUT: "..(midi.vports[real_port].name or ("port "..real_port)))
@@ -852,19 +863,6 @@ local Free = (function()
       print(L.label.." MIDI OUT: connect failed for port "..real_port)
     end
     if rebind_midi_in_if_needed then rebind_midi_in_if_needed() end
-  end
-
-  local function lane_fanout_on(L, canon, note, vel)
-    if lane_want_mx(L)   then MX.on_freeL(canon, note, vel, L.mx_vol_pct) end
-    if lane_want_midi(L) and L.mout then
-      pcall(function() L.mout:note_on(util.clamp(note,0,127), util.clamp(vel or 100,1,127), L.midi_channel) end)
-    end
-  end
-  local function lane_fanout_off(L, canon, note)
-    if lane_want_mx(L)   then MX.off(canon, note) end
-    if lane_want_midi(L) and L.mout then
-      pcall(function() L.mout:note_off(util.clamp(note,0,127), 0, L.midi_channel) end)
-    end
   end
 
   local function lane_gate_secs(L)
@@ -875,15 +873,15 @@ local Free = (function()
     return (60 / bpm) * (S.tick_div or 1/4) * frac
   end
 
-  local function lane_gate_for(L, note)
-    local secs = lane_gate_secs(L)
-    if not secs or secs <= 0 then return end
-    local n = util.clamp(note, 0, 127)
-    clock.run(function()
-      clock.sleep(secs)
-      if L.mout then pcall(function() L.mout:note_off(n, 0, L.midi_channel) end) end
-      if S.mx then local fcanon = S.canonical_names[L.voice_index] or ""; MX.off(fcanon, n) end
-    end)
+  local function lane_fanout_on(L, canon, note, vel, owner)
+    local dur = lane_gate_secs(L)
+    if lane_want_mx(L) then
+      emit_mx(L.id_prefix, owner, canon, note,
+        function() MX.on_freeL(canon, note, vel, L.mx_vol_pct) end, dur)
+    end
+    if lane_want_midi(L) then
+      emit_midi(L.id_prefix, owner, L.mout, L.out_port, L.midi_channel, note, vel, dur)
+    end
   end
 
   local function active_notes_ascending(L)
@@ -930,8 +928,6 @@ local Free = (function()
   return {
     setup_midi_out = setup_lane_midi_out,
     fanout_on  = lane_fanout_on,
-    fanout_off = lane_fanout_off,
-    gate_for   = lane_gate_for,
     act_names  = active_names,
     want_mx    = lane_want_mx,
     want_midi  = lane_want_midi,
@@ -955,25 +951,52 @@ local function clock_loop()
       S.swing_phase = 1 - S.swing_phase
     else S.swing_phase = 0 end
     clock.sync(len)
-    local remain = {}
-    for _,e in ipairs(S.evq) do
+    local pending = S.evq
+    S.evq = {}
+    for _,e in ipairs(pending) do
       e.steps = e.steps - 1
-      if e.steps <= 0 then e.fn() else table.insert(remain, e) end
+      if e.steps <= 0 then e.fn() else table.insert(S.evq, e) end
     end
-    S.evq = remain
     redraw()
   end
 end
 
 -- ===== Panic helpers =====
-local function panic_all_outputs()
-  if S.mx and S.mx.all_notes_off then pcall(function() S.mx:all_notes_off() end) end
-  if S.midi and S.midi.out then
-    for n,_ in pairs(S.midi.active_notes) do pcall(function() S.midi.out:note_off(n, 0, S.midi.channel) end) end
+-- Hard stop for anything the voice ledger may not know about.
+-- mx.samples has no all-notes-off call, so every engine voice is stopped
+-- directly, and each MIDI destination in use gets CC 123 (All Notes Off).
+local MX_MAX_VOICES = 40
+local function hard_all_off()
+  if engine.mxsamplesoff then
+    for i = 1, MX_MAX_VOICES do pcall(engine.mxsamplesoff, i) end
   end
-  S.midi.active_notes = {}
-  S.freeA.hold_tokens = {}
-  S.freeB.hold_tokens = {}
+  local sent = {}
+  local function all_notes_off(dev, port, ch)
+    if not dev or not ch then return end
+    local key = tostring(port)..":"..tostring(ch)
+    if sent[key] then return end
+    sent[key] = true
+    pcall(function() dev:cc(123, 0, ch) end)
+  end
+  all_notes_off(S.midi.out, S.midi.out_port, S.midi.channel)
+  for _,L in ipairs({S.freeA, S.freeB}) do all_notes_off(L.mout, L.out_port, L.midi_channel) end
+  local arp_dev, arp_port = Arp.out()
+  all_notes_off(arp_dev, arp_port, params:get("arp_midi_out_ch"))
+end
+
+local function panic_all_outputs()
+  S.evq = {}
+  Arp.reset()
+  Voice.clear()
+  hard_all_off()
+  S.chord_hold_tokens, S.chord_active = {}, {}
+  S.last_voiced_notes, S.last_bass_note, S.last_chord_name = nil, nil, nil
+  for _,L in ipairs({S.freeA, S.freeB}) do
+    L.hold_tokens, L.active_map, L.chord_active = {}, {}, {}
+    L.last_name = nil
+  end
+  S.mod = {seventh=false,ninth=false,sus2=false,sus4=false,
+    add_bass=false,mono=false,active=false,hint=""}
 end
 
 -- ===== Chord voice handlers =====
@@ -987,21 +1010,21 @@ end
 local function build_chord_and_symbol(root_note, deg)
   local sc = scale128()
   local eff_ct, eff_sus, eff_bass = mod_effective_build()
+  local spread = S.spread
   local notes, qual, name_root_midi = chordlib.build_chord{
     scale = sc, base_midi = root_note, degree = deg,
-    chord_type = eff_ct, inversion = S.inversion, spread = S.spread,
+    chord_type = eff_ct, inversion = S.inversion, spread = spread,
     sus_mode = eff_sus, voicing_mode = S.voicing, add_bass = eff_bass,
     last_voiced_notes = S.last_voiced_notes, last_bass_note = S.last_bass_note
   }
   local symbol = chordlib.symbol_for(notes, qual, name_root_midi, {
     chord_type = eff_ct, sus_mode = eff_sus, inversion = S.inversion,
-    voicing_mode = S.voicing, add_bass = eff_bass, spread = S.spread
+    voicing_mode = S.voicing, add_bass = eff_bass, spread = spread
   })
   return notes, symbol, qual, name_root_midi
 end
 
-local function schedule_chord_strum_pass(canon, root_note, incoming_vel, deg, tid, cycle_idx, hold_guard)
-  local chord = select(1, build_chord_and_symbol(root_note, deg))
+local function schedule_chord_strum_pass(canon, chord, incoming_vel, id, tid, cycle_idx)
   if not chord or #chord == 0 then return end
 
   local order = make_strum_order(#chord)
@@ -1035,11 +1058,11 @@ local function schedule_chord_strum_pass(canon, root_note, incoming_vel, deg, ti
     )
     local s0 = offs[k] or 0
     local s  = s0 + math.random(0, S.humanize_steps_max or 0)
-    pass_last = math.max(pass_last, s0 + (flam_on and (flam_cnt*flam_space) or 0))
+    pass_last = math.max(pass_last, s + (flam_on and (flam_cnt*flam_space) or 0))
 
     schedule(s, function()
-      if (not hold_guard) or (S.chord_hold_tokens[root_note] == tid) then
-        fanout_note_on(canon, n, v)
+      if S.chord_hold_tokens[id] == tid then
+        fanout_note_on(canon, n, v, tid)
       end
     end)
 
@@ -1048,8 +1071,8 @@ local function schedule_chord_strum_pass(canon, root_note, incoming_vel, deg, ti
         local ds = s + j * flam_space
         local vv = util.clamp(v + j * flam_dvel, 1, 127)
         schedule(ds, function()
-          if (not hold_guard) or (S.chord_hold_tokens[root_note] == tid) then
-            fanout_note_on(canon, n, vv)
+          if S.chord_hold_tokens[id] == tid then
+            fanout_note_on(canon, n, vv, tid)
           end
         end)
       end
@@ -1063,63 +1086,53 @@ local function schedule_chord_strum_pass(canon, root_note, incoming_vel, deg, ti
     local next_idx = (cycle_idx or 1) + 1
     local should_continue = (max_cycles == 0) or (next_idx <= max_cycles)
     schedule(pass_last + gap + 1, function()
-      if should_continue and S.chord_hold_tokens[root_note] == tid then
-        schedule_chord_strum_pass(canon, root_note, incoming_vel, deg, tid, next_idx, hold_guard)
+      if should_continue and params:get("chorder_strum_repeat") == 2
+          and S.chord_hold_tokens[id] == tid then
+        schedule_chord_strum_pass(canon, chord, incoming_vel, id, tid, next_idx)
       end
     end)
   end
 end
 
-local function handle_note_on(canon, root_note, vel, deg)
-  local _, _, _, eff_mono = mod_effective_build()
-  if eff_mono then
-    if S.chord_active[root_note] then
-      for _,n in ipairs(S.chord_active[root_note]) do fanout_note_off(canon, n) end
-      S.chord_active[root_note] = nil
-    end
-    S.last_voiced_notes = { root_note }
-    S.last_bass_note = root_note
-    S.chord_active[root_note] = { root_note }
-    S.last_chord_name = (midi_to_name_oct(root_note))
-    S.last_name_time = now()
-    Arp.refresh()
-    Arp.chord_key(true)
-    fanout_note_on(canon, root_note, vel)
-    return
-  end
-
-  if S.chord_active[root_note] then
-    for _,n in ipairs(S.chord_active[root_note]) do fanout_note_off(canon, n) end
-    S.chord_active[root_note] = nil
-  end
-  local chord, symbol = build_chord_and_symbol(root_note, deg)
-  S.last_voiced_notes = {}; for i,n in ipairs(chord) do S.last_voiced_notes[i] = n end
-  S.last_bass_note = chord[1]
-  S.chord_active[root_note] = { table.unpack(chord) }
-  S.last_chord_name = symbol; S.last_name_time = now()
-  Arp.refresh()
-  Arp.chord_key(true)
-
-  local hold_on   = (params:get("chorder_hold_strum") or 1) == 2
-  local repeat_on = (params:get("chorder_strum_repeat") or 1) == 2
-  local tid = next_trigger_id()
-  if hold_on or repeat_on then S.chord_hold_tokens[root_note] = tid end
-
-  schedule_chord_strum_pass(canon, root_note, vel, deg, tid, 1, hold_on)
+local function handle_note_off(id)
+  local owner = S.chord_hold_tokens[id]
+  S.chord_hold_tokens[id], S.chord_active[id] = nil, nil
+  if owner then Voice.release(owner) end
+  Arp.chord_key(false, id)
 end
 
-local function handle_note_off(canon, root_note)
-  Arp.chord_key(false)
-  if (params:get("chorder_hold_strum") or 1) == 2 then S.chord_hold_tokens[root_note] = nil end
-  local notes = S.chord_active[root_note]
-  if notes then
-    for _,n in ipairs(notes) do fanout_note_off(canon, n) end
-    S.chord_active[root_note] = nil
+local function handle_note_on(canon, root_note, vel, deg, id)
+  handle_note_off(id)
+  local _, _, _, eff_mono = mod_effective_build()
+  local chord, symbol
+  if eff_mono then
+    chord, symbol = {root_note}, midi_to_name_oct(root_note)
+  else
+    chord, symbol = build_chord_and_symbol(root_note, deg)
+  end
+  if not chord or #chord == 0 then return end
+  S.last_voiced_notes = {table.unpack(chord)}
+  S.last_bass_note = chord[1]
+  S.chord_active[id] = {table.unpack(chord)}
+  S.last_chord_name, S.last_name_time = symbol, now()
+  Arp.refresh()
+  Arp.chord_key(true, id)
+  local tid = next_trigger_id()
+  S.chord_hold_tokens[id] = tid
+  if eff_mono then
+    fanout_note_on(canon, root_note, vel, tid)
+  else
+    schedule_chord_strum_pass(canon, chord, vel, id, tid, 1)
   end
 end
 
 -- ===== Free handlers (lane-aware) =====
 local function free_handle_note_on(L, in_note, in_vel)
+  local previous = L.hold_tokens[in_note]
+  if previous then Voice.release(previous) end
+  L.active_map[in_note], L.chord_active[in_note] = nil, nil
+  local tid = next_trigger_id()
+  L.hold_tokens[in_note] = tid
   local incoming = util.clamp(in_vel or 100, 1, 127)
   local base_play_vel = (L.velocity_mode == 1) and L.fixed_velocity or incoming
   local fcanon = S.canonical_names[L.voice_index] or ""
@@ -1128,7 +1141,7 @@ local function free_handle_note_on(L, in_note, in_vel)
     local base = util.clamp(in_note + 12 * (L.transpose_oct or 0), 0, 127)
     local v = util.clamp(base_play_vel + math.random(-(L.hum_vel_range or 0),(L.hum_vel_range or 0)), 1, 127)
     L.active_map[in_note] = base
-    Free.fanout_on(L, fcanon, base, v); Free.gate_for(L, base)
+    Free.fanout_on(L, fcanon, base, v, tid)
     return
   end
 
@@ -1150,7 +1163,7 @@ local function free_handle_note_on(L, in_note, in_vel)
   if L.mode == 1 then
     local v = util.clamp(base_play_vel + math.random(-(L.hum_vel_range or 0),(L.hum_vel_range or 0)), 1, 127)
     L.active_map[in_note] = base
-    Free.fanout_on(L, fcanon, base, v); Free.gate_for(L, base)
+    Free.fanout_on(L, fcanon, base, v, tid)
     return
   end
 
@@ -1171,9 +1184,6 @@ local function free_handle_note_on(L, in_note, in_vel)
   local idx_in_sorted = {}; for i,n in ipairs(sorted) do if idx_in_sorted[n]==nil then idx_in_sorted[n]=i end end
   local n_sorted = #sorted
 
-  local hold_on = L.hold_to_strum or param_is_on(L.id_prefix.."_hold_strum")
-  local tid = next_trigger_id()
-  if hold_on then L.hold_tokens[in_note] = tid end
 
   local emitted = {}
   for k, idx in ipairs(ord) do
@@ -1188,7 +1198,7 @@ local function free_handle_note_on(L, in_note, in_vel)
       L.accent_amt or 0
     )
     free_schedule(L, s, function()
-      if (not hold_on) or (L.hold_tokens[in_note] == tid) then Free.fanout_on(L, fcanon, n, v); Free.gate_for(L, n) end
+      if L.hold_tokens[in_note] == tid then Free.fanout_on(L, fcanon, n, v, tid) end
     end)
     local flam_on = (params:get(L.id_prefix.."_flam") or L.flam) == 2
     if flam_on then
@@ -1199,7 +1209,7 @@ local function free_handle_note_on(L, in_note, in_vel)
         local ds = s + j * flam_space
         local vv = util.clamp(v + j * flam_dvel, 1, 127)
         free_schedule(L, ds, function()
-          if (not hold_on) or (L.hold_tokens[in_note] == tid) then Free.fanout_on(L, fcanon, n, vv); Free.gate_for(L, n) end
+          if L.hold_tokens[in_note] == tid then Free.fanout_on(L, fcanon, n, vv, tid) end
         end)
       end
     end
@@ -1216,22 +1226,9 @@ local function free_handle_note_on(L, in_note, in_vel)
 end
 
 local function free_handle_note_off(L, in_note)
-  if L.mode == 1 or L.key_mode == 3 then
-    local q = L.active_map[in_note]
-    if q ~= nil then
-      L.active_map[in_note] = nil
-      local fcanon = S.canonical_names[L.voice_index] or ""
-      Free.fanout_off(L, fcanon, q)
-    end
-    return
-  end
-  if L.hold_to_strum or param_is_on(L.id_prefix.."_hold_strum") then L.hold_tokens[in_note] = nil end
-  local outs = L.chord_active[in_note]
-  if outs then
-    local fcanon = S.canonical_names[L.voice_index] or ""
-    for _,n in ipairs(outs) do Free.fanout_off(L, fcanon, n) end
-    L.chord_active[in_note] = nil
-  end
+  local owner = L.hold_tokens[in_note]
+  L.hold_tokens[in_note], L.active_map[in_note], L.chord_active[in_note] = nil, nil, nil
+  if owner then Voice.release(owner) end
 end
 
 -- ===== UI helpers =====
@@ -1621,18 +1618,17 @@ setup_midi_in = function(param_index)
     local canon = S.canonical_names[S.voice_index] or ""
     local chord_vel = (S.velocity_mode == 2 and (msg.vel or S.fixed_velocity) or S.fixed_velocity)
 
+    local id = tostring(msg.ch)..":"..tostring(msg.note)
     if msg.type == "note_on" and msg.vel > 0 then
       if chord_ok then
         local pc = msg.note % 12
         if not K.WHITE_SET[pc] then
           local m = S.black_mod_map[pc]
           if m then mod_arm(m, true) end
-          return
-        end
-        local deg = K.WHITE_TO_DEG[pc]
-        if deg then
+        else
+          local deg = K.WHITE_TO_DEG[pc]
           MX.ensure_loaded(S.voice_index)
-          handle_note_on(canon, msg.note, chord_vel, deg)
+          handle_note_on(canon, msg.note, chord_vel, deg, id)
         end
       end
 
@@ -1651,7 +1647,7 @@ setup_midi_in = function(param_index)
       if chord_ok then
         local pc = msg.note % 12
         if K.WHITE_SET[pc] then
-          handle_note_off(canon, msg.note)
+          if S.chord_active[id] then handle_note_off(id) end
         else
           local m = S.black_mod_map[pc]
           if m then mod_arm(m, false) end
@@ -1739,7 +1735,7 @@ local function update_free_visibility(L)
   show_param(L.id_prefix.."_add_bass",            not chroma)
   show_param(L.id_prefix.."_strum_steps",         not chroma)
   show_param(L.id_prefix.."_strum_type",          not chroma)
-  show_param(L.id_prefix.."_hold_strum",          not chroma)
+  show_param(L.id_prefix.."_hold_strum",          false)
   show_param(L.id_prefix.."_vel_fixed",           true)
   show_param(L.id_prefix.."_gate_mode",           true)
 end
@@ -1794,21 +1790,23 @@ local function add_io_section(default_midi_in_index)
     div("I/O · MIDI In"),
     function()
       params:add_option(S.midi.in_dev_param, "MIDI input", S.midi.in_devices, default_midi_in_index)
-      params:set_action(S.midi.in_dev_param, function(i) setup_midi_in(i) end)
+      params:set_action(S.midi.in_dev_param, function(i) panic_all_outputs(); setup_midi_in(i) end)
     end,
     function()
       local ch_opts_in = {"omni"}; for i=1,16 do ch_opts_in[#ch_opts_in+1]=tostring(i) end
       params:add_option(S.midi.in_ch_param, "chord MIDI input ch", ch_opts_in, 2)
+      params:set_action(S.midi.in_ch_param, panic_all_outputs)
     end,
 
     div("I/O · Instruments (Chord)"),
     function()
       params:add_option("chorder_mx_voice", "mx.samples", (#S.display_names>0 and S.display_names or {"(no packs)"}), 1)
-      params:set_action("chorder_mx_voice", function(i) S.voice_index = i; MX.ensure_loaded(i); redraw() end)
+      params:set_action("chorder_mx_voice", function(i) panic_all_outputs(); S.voice_index = i; MX.ensure_loaded(i); redraw() end)
     end,
     function()
       params:add_trigger("chorder_refresh_voices", "refresh instrument list")
       params:set_action("chorder_refresh_voices", function()
+        panic_all_outputs()
         MX.scan()
         local p = params:lookup_param("chorder_mx_voice")
         if p then
@@ -2004,6 +2002,7 @@ local function add_free_lane_section(L, defaults)
     div(L.label.." · MIDI In"),
     function()
       params:add_option(L.midi_in_ch_param, "MIDI input ch", (function() local t={} for i=1,16 do t[#t+1]=tostring(i) end; return t end)(), defaults.in_ch or 2)
+      params:set_action(L.midi_in_ch_param, panic_all_outputs)
     end,
 
     div(L.label.." · Key Input Mode"),
@@ -2011,6 +2010,7 @@ local function add_free_lane_section(L, defaults)
       params:add_option(L.key_mode_param, "",
         {"white keys (diatonic degrees)","all keys → quantized to scale","all keys chromatic (mono only)"}, L.key_mode)
       params:set_action(L.key_mode_param, function(i)
+        panic_all_outputs()
         L.key_mode = i
         if L.key_mode == 3 then
           params:set(L.id_prefix.."_mode", 1); L.mode = 1; panic_all_outputs()
@@ -2026,7 +2026,7 @@ local function add_free_lane_section(L, defaults)
     end,
     function()
       params:add_option(L.id_prefix.."_mx_voice", "mx.samples", (#S.display_names>0 and S.display_names or {"(no packs)"}), 1)
-      params:set_action(L.id_prefix.."_mx_voice", function(i) L.voice_index = i; MX.ensure_loaded(i); redraw() end)
+      params:set_action(L.id_prefix.."_mx_voice", function(i) panic_all_outputs(); L.voice_index = i; MX.ensure_loaded(i); redraw() end)
     end,
 
     div(L.label.." · MIDI Out"),
@@ -2042,7 +2042,7 @@ local function add_free_lane_section(L, defaults)
     div(L.label.." · Mode"),
     function()
       params:add_option(L.id_prefix.."_mode", "play mode", {"mono","chord"}, L.mode)
-      params:set_action(L.id_prefix.."_mode", function(i) L.mode = i end)
+      params:set_action(L.id_prefix.."_mode", function(i) panic_all_outputs(); L.mode = i end)
     end,
 
     div(L.label.." · Chord Build"),
@@ -2121,25 +2121,32 @@ local function add_arp_section()
       params:add_option("arp_enable", "arpeggio", {"off","on"}, 1)
       params:set_action("arp_enable", function(i) if i==2 then Arp.start() else Arp.stop() end end)
     end,
-    function() params:add_option("arp_trigger_mode", "trigger mode", {"key-held","latch"}, 1) end,
+    function()
+      params:add_option("arp_trigger_mode", "trigger mode", {"key-held","latch"}, 1)
+      params:set_action("arp_trigger_mode", Arp.trigger_changed)
+    end,
     function() params:add_option("arp_retrack", "retrack at cycle", {"off","on"}, 1) end,
-    function() params:add_option("arp_free_run", "free-run (ignore key-held)", {"off","on"}, 1) end,
+    function()
+      params:add_option("arp_free_run", "free-run (ignore key-held)", {"off","on"}, 1)
+      params:set_action("arp_free_run", Arp.trigger_changed)
+    end,
 
     div("ARP · Output"),
     function()
       params:add_option("arp_out_mode", "output", {"mx.samples","mx.samples + MIDI","MIDI"}, 1)
-      params:set_action("arp_out_mode", function(_) Arp.hotplug_refresh() end)
+      params:set_action("arp_out_mode", function(_) Arp.silence(); Arp.hotplug_refresh() end)
     end,
     function()
       params:add_option("arp_mx_voice", "mx.samples", (#S.display_names>0 and S.display_names or {"(no packs)"}), 1)
-      params:set_action("arp_mx_voice", function(i) MX.ensure_loaded(i) end)
+      params:set_action("arp_mx_voice", function(i) Arp.silence(); MX.ensure_loaded(i) end)
     end,
     function()
       params:add_option("arp_midi_out_dev", "MIDI out", S.midi.devices, 1)
-      params:set_action("arp_midi_out_dev", function(i) Arp.setup_midi_out(i) end)
+      params:set_action("arp_midi_out_dev", function(i) Arp.silence(); Arp.setup_midi_out(i) end)
     end,
     function()
       params:add_option("arp_midi_out_ch", "MIDI out ch", (function() local t={} for i=1,16 do t[i]=tostring(i) end; return t end)(), 1)
+      params:set_action("arp_midi_out_ch", Arp.silence)
     end,
     function()
       params:add_number("arp_mx_vol_pct", "arp mx volume (%)", 0, 200, S.arp_mx_vol_pct)
@@ -2172,8 +2179,10 @@ local function add_arp_section()
           local cur_genre = (params:lookup_param("arp_pat_genre").options or genres)[i] or "Basics"
           p.options = PatternLib.NAMES_FOR(cur_genre)
           p.count   = #p.options
-          params:set("arp_pat_name", 1)
-          Arp.set_pat(1)
+          -- keep a loaded pattern when restoring a PSET, else start at 1
+          local idx = S.loading and util.clamp(params:get("arp_pat_name") or 1, 1, p.count) or 1
+          params:set("arp_pat_name", idx)
+          Arp.set_pat(idx)
         end
         update_arp_basics_visibility()
       end)
@@ -2244,6 +2253,7 @@ function init()
   add_arp_section()
 
   midi.add = function(dev)
+    panic_all_outputs()
     print("MIDI added: "..(dev.name or "?"))
     rebuild_midi_lists()
     Free.setup_midi_out(S.freeA, params:get(S.freeA.midi_out_dev_param) or 1)
@@ -2251,6 +2261,7 @@ function init()
     Arp.hotplug_refresh()
   end
   midi.remove = function(dev)
+    panic_all_outputs()
     print("MIDI removed: "..(dev.name or "?"))
     rebuild_midi_lists()
     setup_midi_in(params:get(S.midi.in_dev_param) or default_midi_in_index)
@@ -2264,6 +2275,7 @@ function init()
   show_param("chorder_vel_fixed", S.velocity_mode == 1)
   show_param("chorder_inversion", S.voicing ~= 11)
   show_param(S.midi.gate_param, want_midi())
+  show_param("chorder_hold_strum", false)
 
   -- visibility for both lanes
   for _,L in ipairs({S.freeA, S.freeB}) do
@@ -2274,15 +2286,22 @@ function init()
   update_arp_basics_visibility()
 
   recompute_root_midi()
-  clock.run(clock_loop)
+  S.queue_clock = clock.run(clock_loop)
 
   MX.ensure_loaded(S.voice_index)
-  MIDI.setup_out(1)
+  MIDI.setup_out(params:get(S.midi.out_dev_param) or 1)
   Free.setup_midi_out(S.freeA, params:get(S.freeA.midi_out_dev_param) or 1)
   Free.setup_midi_out(S.freeB, params:get(S.freeB.midi_out_dev_param) or 1)
   Arp.hotplug_refresh()
   setup_midi_in(params:get(S.midi.in_dev_param) or default_midi_in_index)
   rebind_midi_in_if_needed()
+
+  -- Restore the last saved settings and push every value into script state.
+  -- S.loading stops the genre action from resetting the saved pattern.
+  S.loading = true
+  pcall(function() params:default() end)
+  params:bang()
+  S.loading = false
   redraw()
 end
 
@@ -2294,6 +2313,7 @@ function key(n, z)
   elseif n == 3 and z == 1 then
     -- K3: panic
     panic_all_outputs()
+    redraw()
   end
 end
 
@@ -2336,5 +2356,7 @@ end
 
 function cleanup()
   if S.midi.input then S.midi.input.event = nil end
+  if S.queue_clock then clock.cancel(S.queue_clock); S.queue_clock = nil end
+  Arp.stop()
   panic_all_outputs()
 end
