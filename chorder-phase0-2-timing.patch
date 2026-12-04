@@ -1,0 +1,584 @@
+diff --git a/README.md b/README.md
+index 4ee0d7f..f824700 100644
+--- a/README.md
++++ b/README.md
+@@ -3,6 +3,7 @@ A four-voice chord-based instrument for Monome Norns.
+ 
+ See [Note lifecycle and panic](docs/note-lifecycle.md) for how notes are released,
+ what panic does, and how to run the tests.
++See [Timing](docs/timing.md) for strum step length in ms, swing, quantize and the beat-locked arp.
+ 
+ - Lanes / voices
+    - Three performance lanes: **Chord** (main), **Free Play A**, and **Free Play B**
+diff --git a/chorder.lua b/chorder.lua
+index 247b3bd..39cd875 100644
+--- a/chorder.lua
++++ b/chorder.lua
+@@ -14,6 +14,7 @@ local Strum     = include "lib/strum"
+ local Feel      = include "lib/feel"
+ local PatternLib= include "lib/patternlib" -- split-out pattern library
+ local Voice = include "lib/voice_lifecycle"
++local Sched = include "lib/scheduler"
+ 
+ -- ===== config =====
+ local BASE = _path.audio .. "mx.samples"
+@@ -41,7 +42,8 @@ local S = {
+ 
+   -- timing / grid (global clock for the event queue)
+   quantize = false, strum_steps = 0, strum_type = 1,
+-  tick_div = 1/4, tick_div_str = "1/4", swing_mode = 1, swing_percent = 0, swing_phase = 0,
++  tick_div = 1/4, tick_div_str = "1/4", swing_mode = 1, swing_percent = 0,
++  step_unit = 1, step_ms = 20,  -- strum step: 1 = quantize division, 2 = milliseconds
+ 
+   -- chord state
+   last_voiced_notes = nil, last_bass_note = nil,
+@@ -54,8 +56,7 @@ local S = {
+   last_chord_name = nil, last_name_time = 0, last_name_timeout = 2.0,
+ 
+   -- queue & tokens
+-  evq = {},
+-  queue_clock = nil,
++  ui_clock = nil,
+   trigger_seq = 0,
+   chord_hold_tokens = {},
+ 
+@@ -669,12 +670,14 @@ local Arp = (function()
+     if pat then print("ARP pattern: "..(pat.name or "(unnamed)")) end
+   end
+ 
+-  -- >>> ARP timing: use ARP-specific divisions (normal + dotted + triplet)
++  -- ARP timing: steps sit on the clock's beat grid (normal, dotted, triplet).
++  local function arp_div()
++    local opt = K.ARP_DIV_OPTS[params:get("arp_div") or 1] or "1/4"
++    return K.ARP_DIV_MAP[opt] or 1/4
++  end
++  -- Straight (unswung) step length in seconds, for gates and ratchets.
+   local function step_seconds()
+-    local i   = params:get("arp_div") or 1
+-    local opt = K.ARP_DIV_OPTS[i] or "1/4"
+-    local div = K.ARP_DIV_MAP[opt] or 1/4
+-    return Feel.step_seconds(div, clock.get_tempo(), params:get("arp_swing_mode") or 1, params:get("arp_swing_pct") or 0, A.step_i)
++    return arp_div() * clock.get_beat_sec()
+   end
+ 
+   local function step_once_pattern()
+@@ -742,21 +745,36 @@ local Arp = (function()
+   end
+ 
+   private = {}
++  local function should_play()
++    local freerun = (params:get("arp_free_run") or 1) == 2
++    local latch = pget("arp_trigger_mode", 1) == 2 and A.latched
++    return S.last_voiced_notes and (freerun or A.has_chord or latch)
++  end
++
++  local function play_step()
++    if not A.cur_pat then select_pattern() end
++    if A.cur_pat and A.cur_pat.basics then
++      if #A.notes_buf == 0 then make_material() end
++    end
++    step_once_pattern()
++  end
++
++  -- Locked to the clock: each step waits for the next grid line of the
++  -- division, so the arp follows tempo changes, MIDI clock and Link.
++  -- Swing delays every odd grid line.
+   local function run()
+     A.running = true
+     A.step_i  = 1
+     while A.running do
+-      local wait = step_seconds()
+-      local freerun = (params:get("arp_free_run") or 1) == 2
+-      local latch = pget("arp_trigger_mode", 1) == 2 and A.latched
+-      if S.last_voiced_notes and (freerun or A.has_chord or latch) then
+-        if not A.cur_pat then select_pattern() end
+-        if A.cur_pat and A.cur_pat.basics then
+-          if #A.notes_buf == 0 then make_material() end
+-        end
+-        step_once_pattern()
++      local div = arp_div()
++      clock.sync(div)
++      local swing = (params:get("arp_swing_mode") or 1) == 2 and (params:get("arp_swing_pct") or 0) / 100 or 0
++      if swing > 0 and math.floor(clock.get_beats() / div + 0.5) % 2 == 1 then
++        clock.sleep(swing * div * clock.get_beat_sec())
+       end
+-      clock.sleep(wait)
++      local skip = A.skip_until and clock.get_beats() < A.skip_until
++      A.skip_until = nil
++      if A.running and not skip and should_play() then play_step() end
+     end
+   end
+ 
+@@ -779,6 +797,12 @@ local Arp = (function()
+       A.has_chord, A.latched = true, true
+       select_pattern()
+       A.step_i = 1
++      -- "immediately": play step 1 on the key press, and skip the grid
++      -- step that follows if it is less than half a step away.
++      if A.running and pget("arp_start", 1) == 2 then
++        play_step()
++        A.skip_until = clock.get_beats() + arp_div() / 2
++      end
+     else
+       A.held[id] = nil
+       A.has_chord = next(A.held) ~= nil
+@@ -937,26 +961,21 @@ local Free = (function()
+   }
+ end)()
+ 
+--- ===== Event queue / clock =====
+-local function queue_in_steps(steps, fn) table.insert(S.evq, {steps=math.max(0, steps), fn=fn}) end
+-local function schedule(step_steps, fn) if not S.quantize and step_steps == 0 then fn() else queue_in_steps(step_steps, fn) end end
+-local function free_schedule(L, step_steps, fn) if not L.quantize and step_steps == 0 then fn() else queue_in_steps(step_steps, fn) end end
++-- ===== Strum timing =====
++-- Each trigger gets a timeline: step 0 is the key press (or the next grid
++-- line when quantized), and later steps are timed from there.
++local function new_timeline(quantize)
++  local swing = (S.swing_mode == 2) and (S.swing_percent / 100) or 0
++  local ms_beats = nil
++  if S.step_unit == 2 then ms_beats = (S.step_ms / 1000) / clock.get_beat_sec() end
++  return Sched.timeline{quantize = quantize, div = S.tick_div, swing = swing, ms_beats = ms_beats}
++end
+ 
+-local function clock_loop()
++-- Redraw often enough for the chord-name timeout; drawing is cheap.
++local UI_FPS = 15
++local function ui_loop()
+   while true do
+-    local len = S.tick_div
+-    if S.swing_mode == 2 and S.swing_percent > 0 then
+-      local s = S.swing_percent / 100
+-      if S.swing_phase == 0 then len = S.tick_div * (1 + s) else len = S.tick_div * (1 - s) end
+-      S.swing_phase = 1 - S.swing_phase
+-    else S.swing_phase = 0 end
+-    clock.sync(len)
+-    local pending = S.evq
+-    S.evq = {}
+-    for _,e in ipairs(pending) do
+-      e.steps = e.steps - 1
+-      if e.steps <= 0 then e.fn() else table.insert(S.evq, e) end
+-    end
++    clock.sleep(1 / UI_FPS)
+     redraw()
+   end
+ end
+@@ -985,7 +1004,7 @@ local function hard_all_off()
+ end
+ 
+ local function panic_all_outputs()
+-  S.evq = {}
++  Sched.cancel_all()
+   Arp.reset()
+   Voice.clear()
+   hard_all_off()
+@@ -1024,7 +1043,7 @@ local function build_chord_and_symbol(root_note, deg)
+   return notes, symbol, qual, name_root_midi
+ end
+ 
+-local function schedule_chord_strum_pass(canon, chord, incoming_vel, id, tid, cycle_idx)
++local function schedule_chord_strum_pass(canon, chord, incoming_vel, id, tid, cycle_idx, tl)
+   if not chord or #chord == 0 then return end
+ 
+   local order = make_strum_order(#chord)
+@@ -1060,7 +1079,7 @@ local function schedule_chord_strum_pass(canon, chord, incoming_vel, id, tid, cy
+     local s  = s0 + math.random(0, S.humanize_steps_max or 0)
+     pass_last = math.max(pass_last, s + (flam_on and (flam_cnt*flam_space) or 0))
+ 
+-    schedule(s, function()
++    Sched.run(tl, s, function()
+       if S.chord_hold_tokens[id] == tid then
+         fanout_note_on(canon, n, v, tid)
+       end
+@@ -1070,7 +1089,7 @@ local function schedule_chord_strum_pass(canon, chord, incoming_vel, id, tid, cy
+       for j=1, flam_cnt do
+         local ds = s + j * flam_space
+         local vv = util.clamp(v + j * flam_dvel, 1, 127)
+-        schedule(ds, function()
++        Sched.run(tl, ds, function()
+           if S.chord_hold_tokens[id] == tid then
+             fanout_note_on(canon, n, vv, tid)
+           end
+@@ -1085,10 +1104,11 @@ local function schedule_chord_strum_pass(canon, chord, incoming_vel, id, tid, cy
+     local max_cycles = params:get("chorder_strum_repeat_cycles") or 0
+     local next_idx = (cycle_idx or 1) + 1
+     local should_continue = (max_cycles == 0) or (next_idx <= max_cycles)
+-    schedule(pass_last + gap + 1, function()
++    local next_at = pass_last + gap + 1
++    Sched.run(tl, next_at, function()
+       if should_continue and params:get("chorder_strum_repeat") == 2
+           and S.chord_hold_tokens[id] == tid then
+-        schedule_chord_strum_pass(canon, chord, incoming_vel, id, tid, next_idx)
++        schedule_chord_strum_pass(canon, chord, incoming_vel, id, tid, next_idx, Sched.after(tl, next_at))
+       end
+     end)
+   end
+@@ -1122,7 +1142,7 @@ local function handle_note_on(canon, root_note, vel, deg, id)
+   if eff_mono then
+     fanout_note_on(canon, root_note, vel, tid)
+   else
+-    schedule_chord_strum_pass(canon, chord, vel, id, tid, 1)
++    schedule_chord_strum_pass(canon, chord, vel, id, tid, 1, new_timeline(S.quantize))
+   end
+ end
+ 
+@@ -1185,6 +1205,7 @@ local function free_handle_note_on(L, in_note, in_vel)
+   local n_sorted = #sorted
+ 
+ 
++  local tl = new_timeline(L.quantize)
+   local emitted = {}
+   for k, idx in ipairs(ord) do
+     local n = notes[idx]
+@@ -1197,7 +1218,7 @@ local function free_handle_note_on(L, in_note, in_vel)
+       L.accent or 1,
+       L.accent_amt or 0
+     )
+-    free_schedule(L, s, function()
++    Sched.run(tl, s, function()
+       if L.hold_tokens[in_note] == tid then Free.fanout_on(L, fcanon, n, v, tid) end
+     end)
+     local flam_on = (params:get(L.id_prefix.."_flam") or L.flam) == 2
+@@ -1208,7 +1229,7 @@ local function free_handle_note_on(L, in_note, in_vel)
+       for j=1, flam_cnt do
+         local ds = s + j * flam_space
+         local vv = util.clamp(v + j * flam_dvel, 1, 127)
+-        free_schedule(L, ds, function()
++        Sched.run(tl, ds, function()
+           if L.hold_tokens[in_note] == tid then Free.fanout_on(L, fcanon, n, vv, tid) end
+         end)
+       end
+@@ -1944,7 +1965,15 @@ local function add_timing_section()
+ 
+     div("Timing · Strum"),
+     function()
+-      params:add_number("chorder_strum", "strum (steps of division)", 0, 32, S.strum_steps)
++      params:add_option("chorder_step_unit", "strum step length", {"quantize division","milliseconds"}, S.step_unit)
++      params:set_action("chorder_step_unit", function(i) S.step_unit = i; show_param("chorder_step_ms", i == 2) end)
++    end,
++    function()
++      params:add_number("chorder_step_ms", "strum step (ms)", 1, 250, S.step_ms)
++      params:set_action("chorder_step_ms", function(v) S.step_ms = util.clamp(v, 1, 250) end)
++    end,
++    function()
++      params:add_number("chorder_strum", "strum (steps)", 0, 32, S.strum_steps)
+       params:set_action("chorder_strum", function(v) S.strum_steps = util.clamp(v,0,32); redraw() end)
+     end,
+     function()
+@@ -2130,6 +2159,7 @@ local function add_arp_section()
+       params:add_option("arp_free_run", "free-run (ignore key-held)", {"off","on"}, 1)
+       params:set_action("arp_free_run", Arp.trigger_changed)
+     end,
++    function() params:add_option("arp_start", "first step", {"next grid step","immediately"}, 1) end,
+ 
+     div("ARP · Output"),
+     function()
+@@ -2272,6 +2302,7 @@ function init()
+   end
+ 
+   show_param("chorder_swing_pct", S.swing_mode == 2)
++  show_param("chorder_step_ms", S.step_unit == 2)
+   show_param("chorder_vel_fixed", S.velocity_mode == 1)
+   show_param("chorder_inversion", S.voicing ~= 11)
+   show_param(S.midi.gate_param, want_midi())
+@@ -2286,7 +2317,7 @@ function init()
+   update_arp_basics_visibility()
+ 
+   recompute_root_midi()
+-  S.queue_clock = clock.run(clock_loop)
++  S.ui_clock = clock.run(ui_loop)
+ 
+   MX.ensure_loaded(S.voice_index)
+   MIDI.setup_out(params:get(S.midi.out_dev_param) or 1)
+@@ -2356,7 +2387,8 @@ end
+ 
+ function cleanup()
+   if S.midi.input then S.midi.input.event = nil end
+-  if S.queue_clock then clock.cancel(S.queue_clock); S.queue_clock = nil end
++  if S.ui_clock then clock.cancel(S.ui_clock); S.ui_clock = nil end
++  Sched.cancel_all()
+   Arp.stop()
+   panic_all_outputs()
+ end
+diff --git a/docs/timing.md b/docs/timing.md
+new file mode 100644
+index 0000000..f01744c
+--- /dev/null
++++ b/docs/timing.md
+@@ -0,0 +1,44 @@
++# Timing
++
++All strum, flam, repeat and arp timing now follows the Norns clock (and so
++MIDI clock or Link when Norns is synced to them).
++
++## Strums, flams and repeats
++
++- Each key press starts its own timeline. With **quantize chords** off,
++  step 0 plays at once and later steps are timed from the press. Before,
++  later steps followed a global tick, so the first gap was a random part of
++  a step.
++- With quantize on, step 0 waits for the next grid line of the quantize
++  division, and later steps follow the grid.
++- **Swing** delays every odd grid line by the swing amount (50% = half a
++  step). Before, swing used `clock.sync` with odd lengths, which landed
++  steps unevenly.
++- **Strum step length** (Timing & Feel > Strum) sets what one step means:
++  - *quantize division*: one step = the quantize division (as before).
++  - *milliseconds*: one step = **strum step (ms)**, 1-250 ms. Use this for
++    natural strums of 10-40 ms. It applies to strum, flam spacing, repeat
++    gap and humanize timing. Quantize still decides where step 0 lands.
++- Panic and leaving the script cancel every note still waiting to play.
++
++## Arp
++
++- Steps wait for the next grid line of the arp division with
++  `clock.sync`, so the arp stays locked to the beat and follows tempo
++  changes. Before, it timed itself in seconds and drifted.
++- Arp swing delays odd grid steps, as above.
++- **First step** (Arpeggio > Toggle & Trigger):
++  - *next grid step* (default): the first note waits for the grid.
++  - *immediately*: the first note plays on the key press, then the arp
++    joins the grid. A grid step less than half a step away is skipped so
++    two notes don't land together.
++
++## Screen
++
++The screen now redraws 15 times a second on its own clock instead of on
++every quantize tick.
++
++## Tests
++
++`lua5.4 tests/sim/scenarios_test.lua` includes 7 timing scenarios
++(120 BPM, quantize division 1/4 beat = 0.125 s).
+diff --git a/lib/scheduler.lua b/lib/scheduler.lua
+new file mode 100644
+index 0000000..90f9093
+--- /dev/null
++++ b/lib/scheduler.lua
+@@ -0,0 +1,73 @@
++-- lib/scheduler.lua
++-- Beat-based one-shot scheduling for strums, flams and repeat strums.
++--
++-- A timeline is created when a key is pressed. It says where step 0 lands
++-- and how long one step is, so every note of a strum is timed from the key
++-- press (or from the next grid line when quantize is on), never from a
++-- free-running global tick.
++--
++--   local t = Sched.timeline{quantize=true, div=1/4, swing=0.2}
++--   Sched.run(t, 0, fn)          -- step 0: now, or the next grid line
++--   Sched.run(t, 3, fn)          -- three steps later
++--   local t2 = Sched.after(t, 5) -- a new timeline starting at step 5
++--
++-- Steps are either grid steps of `div` beats (with swing delaying odd grid
++-- lines), or fixed lengths in beats (`ms_beats`, for strum speed in ms).
++
++local Sched = {}
++local EPS = 1e-6
++local pending = {}  -- clock ids of jobs still waiting
++
++-- Beat position of grid line k, with swing delaying every odd line.
++local function swung(k, div, swing)
++  return k * div + ((k % 2 == 1) and swing * div or 0)
++end
++
++function Sched.timeline(o)
++  local now = clock.get_beats()
++  local t = {div = o.div, swing = o.swing or 0, ms_beats = o.ms_beats}
++  if o.quantize then
++    t.base, t.k0 = 0, math.ceil(now / o.div - EPS)
++  else
++    t.base, t.k0 = now, 0
++  end
++  if t.ms_beats then t.start = t.base + swung(t.k0, t.div, t.swing) end
++  return t
++end
++
++-- Absolute beat of step s on timeline t.
++function Sched.beat_of(t, s)
++  if t.ms_beats then return t.start + s * t.ms_beats end
++  return t.base + swung(t.k0 + s, t.div, t.swing)
++end
++
++-- A timeline that starts s steps into t (used by repeat strum).
++function Sched.after(t, s)
++  if t.ms_beats then
++    return {div = t.div, swing = t.swing, ms_beats = t.ms_beats, start = Sched.beat_of(t, s)}
++  end
++  return {div = t.div, swing = t.swing, base = t.base, k0 = t.k0 + s}
++end
++
++-- Run fn at an absolute beat. Runs at once, with no coroutine, when due.
++function Sched.at(beat, fn)
++  local wait = beat - clock.get_beats()
++  if wait <= EPS then fn(); return end
++  local id
++  id = clock.run(function()
++    clock.sleep(wait * clock.get_beat_sec())
++    if id then pending[id] = nil end
++    fn()
++  end)
++  pending[id] = true
++end
++
++function Sched.run(t, s, fn) Sched.at(Sched.beat_of(t, s), fn) end
++
++-- Drop every job still waiting (panic, script exit).
++function Sched.cancel_all()
++  for id in pairs(pending) do clock.cancel(id) end
++  pending = {}
++end
++
++return Sched
+diff --git a/tests/sim/norns_stub.lua b/tests/sim/norns_stub.lua
+index f459e18..b5d21ba 100644
+--- a/tests/sim/norns_stub.lua
++++ b/tests/sim/norns_stub.lua
+@@ -3,6 +3,7 @@
+ -- params implementation. Load it, then dofile("chorder.lua") and call init().
+ 
+ NOW, TEMPO, LOG = 0, 120, {}
++ON_TIMES = {}   -- {t=seconds, key=...} for every note-on, in order
+ SOUNDING = {}   -- "port:ch:note" -> true while a MIDI note is on
+ MX_ON = {}      -- "mx:name:note" -> true while an mx.samples voice is on
+ 
+@@ -39,6 +40,7 @@ function clock.sync(b)
+ end
+ function clock.get_tempo() return TEMPO end
+ function clock.get_beats() return NOW / beat() end
++function clock.get_beat_sec() return beat() end
+ function ADVANCE(t)
+   local target = NOW + t
+   while true do
+@@ -59,7 +61,7 @@ end
+ local function device(port)
+   local function key(n, ch) return port..":"..ch..":"..n end
+   return {
+-    note_on = function(_, n, v, ch) SOUNDING[key(n, ch)] = true; LOG[#LOG+1] = "on "..key(n, ch) end,
++    note_on = function(_, n, v, ch) SOUNDING[key(n, ch)] = true; LOG[#LOG+1] = "on "..key(n, ch); ON_TIMES[#ON_TIMES+1] = {t=NOW, key=key(n, ch)} end,
+     note_off = function(_, n, _, ch) SOUNDING[key(n, ch)] = nil; LOG[#LOG+1] = "off "..key(n, ch) end,
+     cc = function(_, cc, _, ch)
+       if cc == 123 then for k in pairs(SOUNDING) do if k:match("^"..port..":"..ch..":") then SOUNDING[k] = nil end end end
+@@ -68,7 +70,12 @@ local function device(port)
+ end
+ midi = { vports = {{name="kbd"}, {name="synth"}}, to_msg = function(d) return d end }
+ INPUT = nil
+-function midi.connect(p) local d = device(p); if p == 1 then INPUT = d end; return d end
++local ports = {}  -- one device object per port, as on norns
++function midi.connect(p)
++  ports[p] = ports[p] or device(p)
++  if p == 1 then INPUT = ports[p] end
++  return ports[p]
++end
+ 
+ -- params
+ local P, order = {}, {}
+@@ -108,7 +115,7 @@ end
+ 
+ -- mx.samples stand-in
+ local mxs = { new = function() return {
+-  on = function(_, d) MX_ON["mx:"..d.name..":"..d.midi] = true; LOG[#LOG+1] = "on mx:"..d.name..":"..d.midi end,
++  on = function(_, d) MX_ON["mx:"..d.name..":"..d.midi] = true; LOG[#LOG+1] = "on mx:"..d.name..":"..d.midi; ON_TIMES[#ON_TIMES+1] = {t=NOW, key="mx:"..d.name..":"..d.midi} end,
+   off = function(_, d) MX_ON["mx:"..d.name..":"..d.midi] = nil; LOG[#LOG+1] = "off mx:"..d.name..":"..d.midi end,
+ } end }
+ function include(path)
+@@ -128,6 +135,16 @@ function STUCK()
+   table.sort(t)
+   return table.concat(t, " ")
+ end
++-- Distinct note-on times (seconds, rounded to 0.1 ms) since index `from`.
++function ON_AT(from)
++  local seen, out = {}, {}
++  for i = (from or 1), #ON_TIMES do
++    local t = math.floor(ON_TIMES[i].t * 10000 + 0.5) / 10000
++    if not seen[t] then seen[t] = true; out[#out+1] = t end
++  end
++  table.sort(out)
++  return out
++end
+ function COUNT_ONS()
+   local n = 0
+   for _, l in ipairs(LOG) do if l:sub(1, 3) == "on " then n = n + 1 end end
+diff --git a/tests/sim/scenarios_test.lua b/tests/sim/scenarios_test.lua
+index dd5292a..150dfd7 100644
+--- a/tests/sim/scenarios_test.lua
++++ b/tests/sim/scenarios_test.lua
+@@ -3,6 +3,12 @@
+ -- Each scenario loads a fresh chorder into the stub runtime, plays notes on a
+ -- virtual keyboard and checks what is still sounding.
+ 
++if _VERSION < "Lua 5.3" then
++  print(_VERSION.." found, but chorder needs Lua 5.3+ (the Norns version).")
++  print("Run with lua5.3 or lua5.4, e.g.: lua5.4 tests/sim/scenarios_test.lua")
++  os.exit(2)
++end
++
+ local real_print = print
+ local failures, passed = 0, 0
+ 
+@@ -102,5 +108,67 @@ scenario("MIDI gate retrigger does not cut the newer note", function()
+   expect_silent("after release")
+ end)
+ 
++-- ---- timing (120 BPM: one beat = 0.5 s, quantize division 1/4 beat = 0.125 s)
++
++local function near(a, b) return math.abs(a - b) < 0.0005 end
++local function expect_times(got, want, what)
++  local g = {}
++  for i = 1, #want do g[i] = got[i] and string.format("%.4f", got[i]) or "nil" end
++  for i = 1, #want do
++    assert(got[i] and near(got[i], want[i]),
++      what..": expected "..table.concat(want, " ").." got "..table.concat(g, " "))
++  end
++end
++
++scenario("strum steps are timed from the key press, not a global tick", function()
++  params:set("chorder_out_mode", 3); params:set("chorder_strum", 1)
++  ADVANCE(0.03); NOTE(60, 100); ADVANCE(0.5)
++  expect_times(ON_AT(), {0.03, 0.155, 0.28}, "unquantized strum")
++end)
++
++scenario("quantized chord starts on the next grid line", function()
++  params:set("chorder_out_mode", 3); params:set("chorder_quantize", 2); params:set("chorder_strum", 1)
++  ADVANCE(0.03); NOTE(60, 100); ADVANCE(0.5)
++  expect_times(ON_AT(), {0.125, 0.25, 0.375}, "quantized strum")
++end)
++
++scenario("swing delays odd grid lines by the swing amount", function()
++  params:set("chorder_out_mode", 3); params:set("chorder_quantize", 2); params:set("chorder_strum", 1)
++  params:set("chorder_swing_mode", 2); params:set("chorder_swing_pct", 50)
++  ADVANCE(0.01); NOTE(60, 100); ADVANCE(0.6)
++  -- grid lines 1, 2, 3: line 1 and 3 are odd and move 0.0625 s later
++  expect_times(ON_AT(), {0.1875, 0.25, 0.4375}, "swung strum")
++end)
++
++scenario("strum speed in milliseconds", function()
++  params:set("chorder_out_mode", 3); params:set("chorder_strum", 1)
++  params:set("chorder_step_unit", 2); params:set("chorder_step_ms", 20)
++  ADVANCE(0.03); NOTE(60, 100); ADVANCE(0.5)
++  expect_times(ON_AT(), {0.03, 0.05, 0.07}, "20 ms strum")
++end)
++
++scenario("arp steps land on the beat grid", function()
++  params:set("arp_out_mode", 3); params:set("arp_enable", 2)
++  ADVANCE(0.03); NOTE(60, 100); local from = #ON_TIMES + 1
++  ADVANCE(0.6)
++  expect_times(ON_AT(from), {0.125, 0.25, 0.375, 0.5}, "arp grid")
++end)
++
++scenario("arp swing delays odd steps", function()
++  params:set("arp_out_mode", 3); params:set("arp_enable", 2)
++  params:set("arp_swing_mode", 2); params:set("arp_swing_pct", 50)
++  ADVANCE(0.01); NOTE(60, 100); local from = #ON_TIMES + 1
++  ADVANCE(0.6)
++  expect_times(ON_AT(from), {0.1875, 0.25, 0.4375, 0.5}, "arp swing")
++end)
++
++scenario("arp can start immediately on the key press", function()
++  params:set("arp_out_mode", 3); params:set("arp_enable", 2); params:set("arp_start", 2)
++  ADVANCE(0.1); NOTE(60, 100); local from = #ON_TIMES + 1
++  ADVANCE(0.4)
++  -- plays at 0.1, skips the 0.125 grid line (too close), then stays on grid
++  expect_times(ON_AT(from), {0.1, 0.25, 0.375, 0.5}, "immediate arp")
++end)
++
+ real_print(string.format("%d passed, %d failed", passed, failures))
+ if failures > 0 then os.exit(1) end
